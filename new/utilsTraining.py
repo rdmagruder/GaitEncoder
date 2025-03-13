@@ -1,0 +1,509 @@
+import torch
+import utilsModels as uModels
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+from scipy.stats import linregress
+import umap.umap_ as umap
+import seaborn as sns
+
+
+# Define training loop function
+def train_vae(vae, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache):
+    train_losses, val_losses = [], []
+    for epoch in range(num_epochs):
+        vae.train()
+        train_loss = 0
+        for batch in train_loader:
+            data_train, metadata = batch['features'].float().to(device), batch['metadata']
+            actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
+            optimizer.zero_grad()
+            x_recon, z, mu, log_var, pred_gait_speed = vae(data_train)
+            x_recon = x_recon.view(-1, time_steps, numJoints)
+            loss, _ = uModels.loss_function(x_recon, data_train, mu, log_var, pred_gait_speed, actual_gs, scale_cache)
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item()
+        train_losses.append(train_loss / len(train_loader))
+
+        vae.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for batch in val_loader:
+                data_val, metadata_val = batch['features'].float().to(device), batch['metadata']
+                actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
+                x_recon, z, mu, log_var, pred_gait_speed = vae(data_val)
+                x_recon = x_recon.view(-1, time_steps, numJoints)
+                loss, _ = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val,
+                                                scale_cache)
+                val_loss += loss.item()
+            val_losses.append(val_loss / len(val_loader))
+        if (epoch+1) % 5 == 0:
+            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Val Loss: {val_losses[-1]:.4f}")
+
+    return train_losses, val_losses
+
+
+def plot_timeseries_comparison(x, x_recon, x_val, x_val_recon, joint_names, xnum=None, title='Joint Angle Comparison', verbose=False):
+    # If xnum is None, use all features; otherwise, take the first xnum features
+    if xnum is not None:
+        x = x[:, :, :xnum]
+        x_recon = x_recon[:, :, :xnum]
+        x_val = x_val[:, :, :xnum]
+        x_val_recon = x_val_recon[:, :, :xnum]
+        joint_names = joint_names[:xnum]  # Slice joint names for the selected features
+
+    batch_size = x.shape[0]
+    timesteps = np.linspace(0, 100, x.shape[1])
+    features = x.shape[2]
+
+    mean_x = x.mean(axis=0)
+    mean_x_recon = x_recon.mean(axis=0)
+    mean_x_val = x_val.mean(axis=0)
+    mean_x_val_recon = x_val_recon.mean(axis=0)
+
+    std_x = x.std(axis=0)
+    std_x_recon = x_recon.std(axis=0)
+    std_x_val = x_val.std(axis=0)
+    std_x_val_recon = x_val_recon.std(axis=0)
+
+    fig, axes = plt.subplots(features, 2, figsize=(12, 4 * features))
+    for i in range(features):
+
+        ax1 = axes[i, 0]
+        ax1.plot(timesteps, mean_x[:, i],  color='black')
+        ax1.fill_between(timesteps, mean_x[:, i] - std_x[:, i], mean_x[:, i] + std_x[:, i], alpha=0.2, color='black')
+        ax1.plot(timesteps, mean_x_recon[:, i],  color='red')
+        ax1.fill_between(timesteps, mean_x_recon[:, i] - std_x_recon[:, i], mean_x_recon[:, i] + std_x_recon[:, i], alpha=0.2, color='red')
+        ax1.set_title('Training: ' + joint_names[i])
+        ax1.set_xlabel('Time Steps')
+        ax1.set_ylabel('RoM (Degrees)')
+
+        ax2 = axes[i, 1]
+        ax2.plot(timesteps, mean_x_val[:, i],  color='black')
+        ax2.fill_between(timesteps, mean_x_val[:, i] - std_x_val[:, i], mean_x_val[:, i] + std_x_val[:, i], alpha=0.2, color='black')
+        ax2.plot(timesteps, mean_x_val_recon[:, i],  color='blue')
+        ax2.fill_between(timesteps, mean_x_val_recon[:, i] - std_x_val_recon[:, i], mean_x_val_recon[:, i] + std_x_val_recon[:, i], alpha=0.2, color='blue')
+        ax2.set_title('Validation: ' + joint_names[i])
+        ax2.set_xlabel('Time Steps')
+        ax2.set_ylabel('RoM (Degrees)')
+
+    lines = [plt.Line2D([0], [0], color='black', label='Original'),
+             plt.Line2D([0], [0], color='red', label='Training Reconstruction'),
+             plt.Line2D([0], [0], color='blue', label='Validation Reconstruction')]
+    fig.legend(handles=lines, loc='upper center', ncol=3, bbox_to_anchor=(0.5, 1.02))
+
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.suptitle(title)
+    # plt.tight_layout()
+    if verbose:
+        plt.show()
+
+    return fig
+
+# Define function to plot training and validation losses
+def plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, numJoints_to_plot):
+    model.eval()
+    all_data = []
+    all_recon = []
+    all_data_val = []
+    all_recon_val = []
+    with torch.no_grad():
+        for batch in train_loader:
+            data_train = batch['features'].to(device)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
+            x_recon = x_recon.view(data_train.shape)
+            all_data.append(data_train.cpu().numpy())
+            all_recon.append(x_recon.cpu().numpy())
+
+        all_data = np.concatenate(all_data, axis=0)
+        all_recon = np.concatenate(all_recon, axis=0)
+
+        for batch in val_loader:
+            data_val = batch['features'].to(device)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
+            x_recon = x_recon.view(data_val.shape)
+            all_data_val.append(data_val.cpu().numpy())
+            all_recon_val.append(x_recon.cpu().numpy())
+
+        all_data_val = np.concatenate(all_data_val, axis=0)
+        all_recon_val = np.concatenate(all_recon_val, axis=0)
+
+        return plot_timeseries_comparison(all_data, all_recon, all_data_val, all_recon_val, chosen_angles, numJoints_to_plot , verbose=True)
+
+# Define function to plot inverse distance gait speed prediction
+def plot_distance_vs_gait_speed(model, train_loader, val_loader, device):
+    def scatterplot_with_inverse_fit(distance, gait_speed, class_labels, fit_params=None):
+        fig = plt.figure(figsize=(12, 8))
+
+        # Define color mapping: 0 -> Healthy (Green), 1 -> Impaired (Purple)
+        color_map = {0: 'green', 1: 'purple'}
+        colors = np.array([color_map[label] for label in class_labels])
+
+        # Scatterplot of the data
+        plt.scatter(distance, gait_speed, c=colors, alpha=0.3, label="Data Points")
+
+        # Define inverse function
+        def inverse(x, a, b):
+            return a / x + b
+
+        # Fit inverse curve if parameters not provided
+        if fit_params is None:
+            params, _ = curve_fit(inverse, distance, gait_speed, maxfev=10000)
+            a, b = params
+            fit_params = (a, b)
+        else:
+            a, b = fit_params
+
+        # Generate fit line
+        sorted_distance = np.sort(distance)
+        fit_line = inverse(sorted_distance, a, b)
+
+        plt.plot(sorted_distance, fit_line, color='black', linewidth=2, label="Inverse Fit")
+
+        # Calculate R^2
+        residual = gait_speed - inverse(distance, a, b)
+        ss_res = np.sum(residual ** 2)
+        ss_tot = np.sum((gait_speed - np.mean(gait_speed)) ** 2)
+        r_squared = 1 - (ss_res / ss_tot)
+
+        # Add R^2 text
+        plt.text(
+            0.5, 0.9, f"$R^2$ = {r_squared:.2f}",
+            ha='center', va='center', transform=plt.gca().transAxes,
+            fontsize=12, color='black', verticalalignment='top'
+        )
+
+        # Add labels, legend, and grid
+        plt.xlabel("Distance (Normalized)")
+        plt.ylabel("Gait Speed (m/s)")
+        plt.title("Scatterplot of Distance vs Actual Gait Speed with Inverse Fit")
+        plt.grid(True)
+
+        # Custom legend
+        from matplotlib.lines import Line2D
+        legend_elements = [
+            Line2D([0], [0], marker='o', color='w', label='Healthy', markerfacecolor='green', markersize=8),
+            Line2D([0], [0], marker='o', color='w', label='Impaired', markerfacecolor='purple', markersize=8),
+            Line2D([0], [0], color='black', linewidth=2, label="Inverse Fit")
+        ]
+        plt.legend(handles=legend_elements, loc="best", fontsize=10)
+
+        plt.tight_layout()
+
+        return fig, fit_params, r_squared
+
+    model.eval()
+    with torch.no_grad():
+        train_mu_all = []
+        train_actual_gs_all = []
+        train_labels_all = []
+        for batch in train_loader:  # Using train_loader as per your example
+            data_train = batch['features'].float().to(device)
+            metadata_train = batch['metadata']
+
+            # Extract class labels from metadata['subjectTags']
+            class_labels = [m['subjectTags'] for m in metadata_train]  # Assuming subjectTags contains a list of strings
+
+            # Map the class labels to numerical values
+            class_labels = np.array(
+                [0 if tag == '[\'healthy\']' else 1 for tag in
+                 class_labels])  # Map 'healthy' to 0, 'osteoarthritis' to 1
+
+            # Forward pass through the model
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
+            train_mu_all.append(mu.cpu().numpy())
+            train_actual_gs_all.append(
+                torch.tensor([m['gait_speed'] for m in metadata_train], dtype=torch.float32).cpu().numpy())
+            train_labels_all.append(class_labels)  # Use numerical class labels
+
+        # Concatenate results
+        train_mu_all = np.concatenate(train_mu_all, axis=0)
+        train_actual_gs_all = np.concatenate(train_actual_gs_all, axis=0)
+        train_labels_all = np.concatenate(train_labels_all, axis=0)
+
+        # Compute distance vector (normalized by latent space dimension)
+        distance_vector = np.linalg.norm(train_mu_all, axis=1) / np.sqrt(train_mu_all.shape[1])
+
+        # Plot scatterplot with inverse fit
+        fig, fit_params, r_squared = scatterplot_with_inverse_fit(
+            distance_vector, train_actual_gs_all, train_labels_all
+        )
+
+        plt.show()
+
+    model.eval()
+    with torch.no_grad():
+        val_mu_all = []
+        val_actual_gs_all = []
+        val_labels_all = []
+        for batch in val_loader:  # Using val_loader as per your example
+            data_val = batch['features'].float().to(device)
+            metadata_val = batch['metadata']
+
+            # Extract class labels from metadata['subjectTags']
+            class_labels = [m['subjectTags'] for m in metadata_val]  # Assuming subjectTags contains a list of strings
+
+            # Map the class labels to numerical values
+            class_labels = np.array(
+                [0 if tag == '[\'healthy\']' else 1 for tag in
+                 class_labels])  # Map 'healthy' to 0, 'osteoarthritis' to 1
+
+            # Forward pass through the model
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
+            val_mu_all.append(mu.cpu().numpy())
+            val_actual_gs_all.append(
+                torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).cpu().numpy())
+            val_labels_all.append(class_labels)  # Use numerical class labels
+
+        # Concatenate results
+        val_mu_all = np.concatenate(val_mu_all, axis=0)
+        val_actual_gs_all = np.concatenate(val_actual_gs_all, axis=0)
+        val_labels_all = np.concatenate(val_labels_all, axis=0)
+
+        # Compute distance vector (normalized by latent space dimension)
+        distance_vector = np.linalg.norm(val_mu_all, axis=1) / np.sqrt(val_mu_all.shape[1])
+
+        # Plot scatterplot with inverse fit
+        fig, _, _ = scatterplot_with_inverse_fit(
+            distance_vector, val_actual_gs_all, val_labels_all, fit_params=fit_params
+        )
+
+        plt.show()
+
+        return train_mu_all,  train_labels_all, val_mu_all, val_labels_all
+
+
+def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
+    def scatterplot_with_linear_fit(pred_gait_speed, actual_gait_speed, class_labels, fit_params=None):
+        fig = plt.figure(figsize=(12, 8))
+
+        # Define color mapping: 0 -> Healthy (Green), 1 -> Impaired (Purple)
+        color_map = {0: 'green', 1: 'purple'}
+        colors = np.array([color_map[label] for label in class_labels])
+
+        # Scatterplot of the data
+        plt.scatter(pred_gait_speed, actual_gait_speed, c=colors, alpha=0.3, label="Data Points")
+
+        # Fit linear regression if parameters are not provided
+        if fit_params is None:
+            slope, intercept, r_value, _, _ = linregress(pred_gait_speed, actual_gait_speed)
+            fit_params = (slope, intercept, r_value)
+        else:
+            slope, intercept, r_value = fit_params
+
+        # Generate fit line
+        sorted_pred_gs = np.sort(pred_gait_speed)
+        fit_line = slope * sorted_pred_gs + intercept
+        plt.plot(sorted_pred_gs, fit_line, color='black', linewidth=2, label="Linear Fit")
+
+        # Calculate R^2
+        r_squared = r_value ** 2
+
+        # Add R^2 text
+        plt.text(
+            0.1, 0.9, f"$R^2$ = {r_squared:.2f}",
+            ha='center', va='center', transform=plt.gca().transAxes,
+            fontsize=12, color='black', verticalalignment='top'
+        )
+
+        # Add labels, legend, and grid
+        plt.xlabel("Predicted Gait Speed (m/s)")
+        plt.ylabel("Actual Gait Speed (m/s)")
+        plt.title("Scatterplot of Predicted vs Actual Gait Speed with Linear Fit")
+        plt.grid(True)
+
+        # Custom legend
+        from matplotlib.lines import Line2D
+        legend_elements = [
+            Line2D([0], [0], marker='o', color='w', label='Healthy', markerfacecolor='green', markersize=8),
+            Line2D([0], [0], marker='o', color='w', label='Impaired', markerfacecolor='purple', markersize=8),
+            Line2D([0], [0], color='black', linewidth=2, label="Linear Fit")
+        ]
+        plt.legend(handles=legend_elements, loc="best", fontsize=10)
+
+        plt.tight_layout()
+
+        return fig, fit_params, r_squared
+
+    model.eval()
+    with torch.no_grad():
+        train_pred_gs_all = []
+        train_actual_gs_all = []
+        train_labels_all = []
+        train_mu_all = []
+
+        for batch in train_loader:
+            data_train = batch['features'].float().to(device)
+            metadata_train = batch['metadata']
+
+            # Extract class labels
+            if subjectTags:
+                class_labels = np.array(
+                    [0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata_train]]
+                )
+            else:
+                class_labels = np.array(
+                    [0 if tag == '[\'pre\']' else 1 for tag in [m['prepost'] for m in metadata_train]]
+                )
+
+            # Forward pass through the model
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
+            train_mu_all.append(mu.cpu().numpy())
+            train_pred_gs_all.append(pred_gait_speed.cpu().numpy())
+            train_actual_gs_all.append(
+                np.array([m['gait_speed'] for m in metadata_train], dtype=np.float32)
+            )
+            train_labels_all.append(class_labels)
+
+        # Concatenate results
+        train_pred_gs_all = np.concatenate(train_pred_gs_all, axis=0)
+        train_actual_gs_all = np.concatenate(train_actual_gs_all, axis=0)
+        train_labels_all = np.concatenate(train_labels_all, axis=0)
+        train_mu_all = np.concatenate(train_mu_all, axis=0)
+
+        # Plot scatterplot with linear fit
+        fig, fit_params, r_squared = scatterplot_with_linear_fit(
+            train_pred_gs_all, train_actual_gs_all, train_labels_all
+        )
+        plt.show()
+
+    with torch.no_grad():
+        val_pred_gs_all = []
+        val_actual_gs_all = []
+        val_labels_all = []
+        val_mu_all = []
+
+        for batch in val_loader:
+            data_val = batch['features'].float().to(device)
+            metadata_val = batch['metadata']
+
+            # Extract class labels
+            if subjectTags:
+                class_labels = np.array(
+                    [0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata_val]]
+                )
+            else:
+                class_labels = np.array(
+                    [0 if tag == '[\'pre\']' else 1 for tag in [m['prepost'] for m in metadata_val]]
+                )
+
+            # Forward pass through the model
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
+            val_mu_all.append(mu.cpu().numpy())
+            val_pred_gs_all.append(pred_gait_speed.cpu().numpy())
+            val_actual_gs_all.append(
+                np.array([m['gait_speed'] for m in metadata_val], dtype=np.float32)
+            )
+            val_labels_all.append(class_labels)
+
+        # Concatenate results
+        val_pred_gs_all = np.concatenate(val_pred_gs_all, axis=0)
+        val_actual_gs_all = np.concatenate(val_actual_gs_all, axis=0)
+        val_labels_all = np.concatenate(val_labels_all, axis=0)
+        val_mu_all = np.concatenate(val_mu_all, axis=0)
+
+        # Plot scatterplot with linear fit using train fit_params
+        fig, _, _ = scatterplot_with_linear_fit(
+            val_pred_gs_all, val_actual_gs_all, val_labels_all, fit_params=fit_params
+        )
+        plt.show()
+
+    return train_mu_all, train_labels_all, val_mu_all, val_labels_all
+
+# Define function to plot latent space representations
+def plot_latent_space(mu_values, labels, title='Latent Space Representation', class_mapping=None):
+    # Apply UMAP transformation
+    mu_umap = umap.UMAP(n_neighbors=15, min_dist=0.1, metric='euclidean').fit_transform(mu_values)
+
+    # If class_mapping is not provided, default to a basic mapping
+    if class_mapping is None:
+        class_mapping = {'Healthy': 0, 'Impaired': 1}
+
+    # Invert class_mapping to get numeric -> label mapping
+    label_mapping = {v: k for k, v in class_mapping.items()}
+
+    # Convert numeric labels to class names
+    label_names = np.array([label_mapping[label] for label in labels])
+
+    # Define color palette
+    unique_labels = np.unique(labels)
+    color_palette = sns.color_palette("tab10", len(unique_labels))
+    label_to_color = {label: color_palette[i] for i, label in enumerate(unique_labels)}
+
+    # Assign colors based on labels
+    color_idx = np.array([label_to_color[label] for label in labels])
+
+    # Plot
+    plt.figure(figsize=(8, 6))
+    scatter = plt.scatter(mu_umap[:, 0], mu_umap[:, 1], c=color_idx, s=50, edgecolors='k', alpha=0.4)
+
+    # Create legend using class names
+    handles = [plt.Line2D([0], [0], marker='o', color=color_palette[i], label=label_mapping[label], linestyle='')
+               for i, label in enumerate(unique_labels)]
+
+    plt.legend(handles=handles, title='Classes', bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.xlabel("UMAP 1", fontsize=14)
+    plt.ylabel("UMAP 2", fontsize=14)
+    plt.title(title, fontsize=16)
+
+    plt.grid(False)
+    sns.despine(trim=True)
+    plt.tight_layout()
+    plt.show()
+
+
+# Define function to plot latent space representations of all disorders
+def plot_latent_space_all_disorders(model, data_loader, device, verbose=True):
+    model.eval()
+    with torch.no_grad():
+        mu_all = []
+        labels_all = []
+        for batch in data_loader:
+            data = batch['features'].float().to(device)
+            metadata = batch['metadata']
+
+            # Extract class labels
+            if verbose:
+                # Define a mapping for class labels
+                class_mapping = {'[\'healthy\']': 0,
+                                '[\'osteoarthritis\']': 1,
+                                '[\'Stroke\']': 2,
+                                '[\'CerebralPalsy\']': 3,
+                                '[\'elderly\']': 4,
+                                '[\'FSHD\']': 5,
+                                '[\'DM\']': 6,
+                                '[\'PD_noFoG\']': 7,
+                                '[\'PD_noFoG\']': 8
+                                 }
+                # Encode the class labels
+                class_labels = np.array([class_mapping.get(tag, -1) for tag in [m['subjectTags'] for m in metadata]])
+            else:
+                class_labels = np.array([0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata]])
+
+            # Forward pass through the model
+            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            mu_all.append(mu.cpu().numpy())
+            labels_all.append(class_labels)
+
+        # Concatenate results
+        mu_all = np.concatenate(mu_all, axis=0)
+        labels_all = np.concatenate(labels_all, axis=0)
+
+        # Plot latent space representations
+        if verbose:
+            class_mapping_pretty = {'Healthy': 0,
+                                    'Osteoarthritis': 1,
+                                    'Stroke': 2,
+                                    'Cerebral Palsy': 3,
+                                    'Elderly': 4,
+                                    'FSHD': 5,
+                                    'Myotonic Dystrophy': 6,
+                                    'Parkinson\'s Disease': 7,
+                                    'Parkinson\'s Disease (FoG)': 8
+                                    }
+            plot_latent_space(mu_all, labels_all, title='Latent Space Representation of All Disorders', class_mapping=class_mapping_pretty)
+        else:
+            plot_latent_space(mu_all, labels_all, title='Latent Space Representation of Healthy and Pathological Gait')
+
+        return mu_all, labels_all

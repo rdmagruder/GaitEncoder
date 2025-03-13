@@ -1,0 +1,601 @@
+import torch
+import numpy as np
+from collections import defaultdict
+from sklearn.cluster import KMeans
+from sklearn.metrics import accuracy_score
+from sklearn.decomposition import PCA
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+import pandas as pd
+import seaborn as sns
+from scipy.stats import pearsonr
+
+
+# Get mu values (latent space representations) and pre/post labels
+def get_mu_values(vae, data_loader, device):
+    mu_dict = defaultdict(list)
+    prepost_dict = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features)
+
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            prepost_label = metadata[i]['prepost']
+            mu_dict[patient_id].append(mu[i])
+            prepost_dict[patient_id].append(prepost_label)
+
+    return mu_dict, prepost_dict
+
+
+# K-means clustering for all patients
+def kmeans_clustering(mu_dict, prepost_dict, num_clusters=2):
+    all_mu_values = []
+    all_labels = []
+
+    # Collect all mu values and corresponding labels from all patients
+    for patient_id in mu_dict.keys():
+        mu_values = torch.stack(mu_dict[patient_id]).cpu().numpy()  # Convert to numpy for clustering
+        prepost_labels = [1 if label == 'on' else 0 for label in prepost_dict[patient_id]]  # 'on' or 'off'
+
+        all_mu_values.append(mu_values)
+        all_labels.append(prepost_labels)
+
+    # Flatten the data for K-Means
+    all_mu_values = np.vstack(all_mu_values)
+    all_labels = np.concatenate(all_labels)
+
+    # Perform K-Means clustering
+    kmeans = KMeans(n_clusters=num_clusters, n_init="auto", random_state=42)
+    predicted_labels = kmeans.fit_predict(all_mu_values)
+
+    # Calculate accuracy by comparing predicted labels with actual pre/post labels
+    accuracy = accuracy_score(all_labels, predicted_labels)
+    print(f"Overall Clustering Accuracy: {accuracy * 100:.2f}%")
+
+    # If needed, return individual clustering results per patient
+    kmeans_dict = defaultdict(list)
+    start_idx = 0
+    for patient_id in mu_dict.keys():
+        num_samples = len(mu_dict[patient_id])
+        kmeans_dict[patient_id] = predicted_labels[start_idx:start_idx + num_samples]
+        start_idx += num_samples
+
+    return kmeans_dict, all_mu_values, predicted_labels, all_labels
+
+
+# PCA for visualization of clusters
+def visualize_pca(all_mu_values, all_labels, title="PCA Visualization of K-Means Clusters (True Classes)"):
+    # Reduce dimensions using PCA
+    pca = PCA(n_components=2)
+    reduced_data = pca.fit_transform(all_mu_values)
+
+    # Create the plot
+    plt.figure(figsize=(8, 6))
+
+    colors = ListedColormap(['#FF6347', '#1E90FF'])
+
+    # Color points based on true labels (on = 1, off = 0)
+    scatter = plt.scatter(reduced_data[:, 0], reduced_data[:, 1], c=all_labels, cmap=colors, marker='o', alpha=0.6)
+
+    # Add a color bar with labels
+    cbar = plt.colorbar(scatter)
+    cbar.set_ticks([0, 1])
+    cbar.set_ticklabels(['off', 'on'])
+
+    plt.title(title)
+    plt.xlabel("PCA Component 1")
+    plt.ylabel("PCA Component 2")
+    plt.show()
+
+
+# Get average mu values for a healthy control group
+def get_healthy_mu_values(vae, data_loader, device):
+    vae.eval()
+    healthy_mu_values = []
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features)
+
+        for i in range(len(metadata)):
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
+                healthy_mu_values.append(mu[i].cpu().numpy())
+
+    return np.mean(healthy_mu_values, axis=0)
+
+# Get average mu values for on and off medication states per patient
+def get_prepost_mu_values(vae, data_loader, device):
+    vae.eval()
+    off_mu_values = defaultdict(list)
+    on_mu_values = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features)
+
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            if metadata[i]['prepost'] == 'off':
+                off_mu_values[patient_id].append(mu[i].cpu().numpy())
+            else:
+                on_mu_values[patient_id].append(mu[i].cpu().numpy())
+
+    off_mu_avg = {patient_id: np.mean(mu_values, axis=0) for patient_id, mu_values in off_mu_values.items()}
+    on_mu_avg = {patient_id: np.mean(mu_values, axis=0) for patient_id, mu_values in on_mu_values.items()}
+
+    # Only return patients with both on and off states
+    common_patients = set(off_mu_avg.keys()).intersection(on_mu_avg.keys())
+    return {patient_id: (off_mu_avg[patient_id], on_mu_avg[patient_id]) for patient_id in common_patients}
+
+# Calculate the distance between on and off states to healthy control group
+def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict):
+    distances = {}
+    delta_distances = {}
+
+    for patient_id, (off_mu, on_mu) in prepost_mu_dict.items():
+        off_distance = np.linalg.norm(healthy_mu - off_mu)
+        on_distance = np.linalg.norm(healthy_mu - on_mu)
+        distances[patient_id] = (off_distance, on_distance)
+
+        delta_distances[patient_id] = off_distance - on_distance
+
+    return distances, delta_distances
+
+# Get metadata not stored in the dataloader
+def add_metadata(patient_dict, file_path):
+    metadata_PD = pd.read_excel(file_path)
+
+    # Convert IDs to strings for consistency
+    metadata_PD['ID'] = metadata_PD['ID'].astype(str)
+    excluded_ids = {'SUB04', 'SUB23', 'SUB25', 'SUB26'}  # Set for quick lookup
+
+    # Patients to remove from analysis
+    patients_to_remove = [pid for pid in patient_dict.keys() if str(pid) in excluded_ids]
+
+    # Remove those patients from the dictionary
+    for pid in patients_to_remove:
+        del patient_dict[pid]
+
+    for patient_id in list(patient_dict.keys()):  # Iterate over updated patient_dict
+
+        # Convert patient ID to string
+        patient_id_str = str(patient_id)
+
+        # Find row where metadata 'ID' matches patient_id
+        patient_meta = metadata_PD[metadata_PD['ID'] == patient_id_str]
+
+        if patient_meta.empty:
+            print(f"Warning: No metadata found for patient {patient_id_str}")
+            continue  # Skip this patient if no metadata is found
+
+        # Convert patient_dict entry to list
+        patient_dict[patient_id] = [patient_dict[patient_id]]
+
+        # Append UPDRS difference scores
+        patient_dict[patient_id].append((patient_meta['ON - UPDRS-II - walking'].values[0] -
+                                         patient_meta['OFF - UPDRS-II - walking'].values[0]) * -1)
+        patient_dict[patient_id].append((patient_meta['ON - UPDRS-III - walking'].values[0] -
+                                         patient_meta['OFF - UPDRS-III - walking'].values[0]) * -1)
+        patient_dict[patient_id].append((patient_meta['ON - UPDRS-II'].values[0] -
+                                         patient_meta['OFF - UPDRS-II'].values[0]) * -1)
+        patient_dict[patient_id].append((patient_meta['ON - UPDRS-III'].values[0] -
+                                         patient_meta['OFF - UPDRS-III'].values[0]) * -1)
+
+    return patient_dict
+
+def add_metadata_separate_updrs(patient_dict, file_path):
+    """
+    Adds both OFF and ON medication UPDRS scores to patient_dict without just taking the difference.
+    """
+    metadata_PD = pd.read_excel(file_path)
+
+    # Convert IDs to strings for consistency
+    metadata_PD['ID'] = metadata_PD['ID'].astype(str)
+    excluded_ids = {'SUB04', 'SUB23', 'SUB25', 'SUB26'}  # Set for quick lookup
+
+    # Remove excluded patients
+    for pid in list(patient_dict.keys()):
+        if str(pid) in excluded_ids:
+            del patient_dict[pid]
+
+    for patient_id in list(patient_dict.keys()):
+        patient_id_str = str(patient_id)
+
+        # Find row where metadata 'ID' matches patient_id
+        patient_meta = metadata_PD[metadata_PD['ID'] == patient_id_str]
+        if patient_meta.empty:
+            print(f"Warning: No metadata found for patient {patient_id_str}")
+            continue  # Skip if no metadata found
+
+        # Convert patient_dict entry to list
+        patient_dict[patient_id] = [patient_dict[patient_id]]
+
+        # Append OFF and ON medication UPDRS scores separately
+        patient_dict[patient_id] += [
+            patient_meta['OFF - UPDRS-II - walking'].values[0],
+            patient_meta['ON - UPDRS-II - walking'].values[0],
+            patient_meta['OFF - UPDRS-III - walking'].values[0],
+            patient_meta['ON - UPDRS-III - walking'].values[0],
+            patient_meta['OFF - UPDRS-II'].values[0],
+            patient_meta['ON - UPDRS-II'].values[0],
+            patient_meta['OFF - UPDRS-III'].values[0],
+            patient_meta['ON - UPDRS-III'].values[0]
+        ]
+
+    return patient_dict
+
+# Plot the distance to healthy control group compared to the change in UPDRS scores (ON - OFF)
+def plot_distance_vs_UPDRS(patient_dict, title="Change in Distance to Healthy vs. Change in UPDRS Scores"):
+    # Calculate the changes in UPDRS scores (ON - OFF)
+    data = {
+        "Delta Distance to Healthy": [patient_dict[patient_id][0] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-II - walking": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-III - walking": [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-II": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-III": [patient_dict[patient_id][4] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    # Define UPDRS categories for x-axis
+    updrs_categories = [
+        "Change in UPDRS-II",
+        "Change in UPDRS-III",
+        "Change in UPDRS-II - walking",
+        "Change in UPDRS-III - walking",
+    ]
+
+    # Create subplots
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()  # Flatten to easily iterate
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["Delta Distance to Healthy"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("Delta Distance to Healthy")
+        axes[i].set_title(f"{category} vs. Distance")
+        r, p_value = pearsonr(df[category], df["Delta Distance to Healthy"])
+
+        # Annotate the plot with r-value and p-value
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+def plot_off_distance_vs_updrs(patient_dict, title="Off-Distance to Healthy vs. Off-Medication UPDRS"):
+    """
+    Plots the OFF-medication UPDRS scores against the patient's OFF-medication distance from the healthy group.
+    """
+    data = {
+        "OFF Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()],
+        "UPDRS-II - walking (OFF)": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()],
+        "UPDRS-III - walking (OFF)": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()],
+        "UPDRS-II (OFF)": [patient_dict[patient_id][5] for patient_id in patient_dict.keys()],
+        "UPDRS-III (OFF)": [patient_dict[patient_id][7] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II (OFF)",
+        "UPDRS-III (OFF)",
+        "UPDRS-II - walking (OFF)",
+        "UPDRS-III - walking (OFF)"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["OFF Distance to Healthy"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("OFF Distance to Healthy")
+        axes[i].set_title(f"{category} vs. Distance")
+        r, p_value = pearsonr(df[category], df["OFF Distance to Healthy"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_on_distance_vs_updrs(patient_dict, title="On-Distance to Healthy vs. On-Medication UPDRS"):
+    """
+    Plots the ON-medication UPDRS scores against the patient's ON-medication distance from the healthy group.
+    """
+    data = {
+        "ON Distance to Healthy": [patient_dict[patient_id][0][1] for patient_id in patient_dict.keys()],
+        "UPDRS-II - walking (ON)": [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
+        "UPDRS-III - walking (ON)": [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
+        "UPDRS-II (ON)": [patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
+        "UPDRS-III (ON)": [patient_dict[patient_id][8] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II (ON)",
+        "UPDRS-III (ON)",
+        "UPDRS-II - walking (ON)",
+        "UPDRS-III - walking (ON)"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["ON Distance to Healthy"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("ON Distance to Healthy")
+        axes[i].set_title(f"{category} vs. Distance")
+        r, p_value = pearsonr(df[category], df["ON Distance to Healthy"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+
+def get_prepost_gait_speeds(data_loader, device):
+    """
+    Extracts gait speed from metadata and saves it to a patient dictionary.
+
+    Args:
+        data_loader: The data loader containing batches of features and metadata.
+        device: The device to run the model on (e.g., 'cpu' or 'cuda').
+
+    Returns:
+        patient_dict: A dictionary where keys are patient IDs and values are tuples of
+                      (off_state_gait_speeds, on_state_gait_speeds).
+    """
+    patient_dict = defaultdict(lambda: {'off': [], 'on': []})  # Default dict to store off/on gait speeds
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        # Extract gait speeds from metadata
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            gait_speed = metadata[i].get('gait_speed')  # Assuming 'gait_speed' exists in the metadata
+
+            if gait_speed is not None:
+                # Append gait speed to the appropriate list based on the prepost state
+                if metadata[i]['prepost'] == 'off':
+                    patient_dict[patient_id]['off'].append(gait_speed)
+                else:
+                    patient_dict[patient_id]['on'].append(gait_speed)
+
+    # Compute average gait speed for each patient for both 'off' and 'on' states
+    gait_speed_avg = {}
+    for patient_id, states in patient_dict.items():
+        off_gait_speeds = states['off']
+        on_gait_speeds = states['on']
+
+        if off_gait_speeds and on_gait_speeds:
+            gait_speed_avg[patient_id] = (
+                np.mean(off_gait_speeds),
+                np.mean(on_gait_speeds)
+            )
+
+    # Only return patients with both 'off' and 'on' gait speeds
+    common_patients = gait_speed_avg.keys()
+    return {patient_id: gait_speed_avg[patient_id] for patient_id in common_patients}
+
+def plot_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="Change in Gait Speed vs. Change in UPDRS Scores"):
+    """
+    Plots the change in gait speed compared to the change in UPDRS scores (ON - OFF).
+    """
+    data = {
+        "Delta Gait Speed": [gait_speed_dict[patient_id][1] - gait_speed_dict[patient_id][0] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-II - walking": [patient_dict[patient_id][1] - patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-III - walking": [patient_dict[patient_id][3] - patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-II": [patient_dict[patient_id][5] - patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
+        "Change in UPDRS-III": [patient_dict[patient_id][7] - patient_dict[patient_id][8] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "Change in UPDRS-II",
+        "Change in UPDRS-III",
+        "Change in UPDRS-II - walking",
+        "Change in UPDRS-III - walking",
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()  # Flatten to easily iterate
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["Delta Gait Speed"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "red"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("Delta Gait Speed")
+        axes[i].set_title(f"{category} vs. Gait Speed")
+        r, p_value = pearsonr(df[category], df["Delta Gait Speed"])
+
+        # Annotate the plot with r-value and p-value
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+def plot_off_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="Off-Medication Gait Speed vs. UPDRS"):
+    """
+    Plots OFF-medication gait speed against the patient's OFF-medication UPDRS scores.
+    """
+    data = {
+        "OFF Gait Speed": [gait_speed_dict[patient_id][0] for patient_id in patient_dict.keys()],
+        "UPDRS-II - walking (OFF)": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()],
+        "UPDRS-III - walking (OFF)": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()],
+        "UPDRS-II (OFF)": [patient_dict[patient_id][5] for patient_id in patient_dict.keys()],
+        "UPDRS-III (OFF)": [patient_dict[patient_id][7] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II (OFF)",
+        "UPDRS-III (OFF)",
+        "UPDRS-II - walking (OFF)",
+        "UPDRS-III - walking (OFF)"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["OFF Gait Speed"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "red"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("OFF Gait Speed")
+        axes[i].set_title(f"{category} vs. Gait Speed")
+        r, p_value = pearsonr(df[category], df["OFF Gait Speed"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+def plot_on_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="On-Medication Gait Speed vs. UPDRS"):
+    """
+    Plots ON-medication gait speed against the patient's ON-medication UPDRS scores.
+    """
+    data = {
+        "ON Gait Speed": [gait_speed_dict[patient_id][1] for patient_id in patient_dict.keys()],
+        "UPDRS-II - walking (ON)": [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
+        "UPDRS-III - walking (ON)": [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
+        "UPDRS-II (ON)": [patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
+        "UPDRS-III (ON)": [patient_dict[patient_id][8] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II (ON)",
+        "UPDRS-III (ON)",
+        "UPDRS-II - walking (ON)",
+        "UPDRS-III - walking (ON)"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["ON Gait Speed"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "red"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("ON Gait Speed")
+        axes[i].set_title(f"{category} vs. Gait Speed")
+        r, p_value = pearsonr(df[category], df["ON Gait Speed"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+def plot_both_on_off_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="On- and Off-Medication Gait Speed vs. UPDRS"):
+    data = {
+        "Gait Speed": [gait_speed_dict[patient_id][0] for patient_id in patient_dict.keys()] + [gait_speed_dict[patient_id][1] for patient_id in patient_dict.keys()],
+        # include on and off medication UPDRS scores
+        "UPDRS-II - walking": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
+        "UPDRS-III - walking": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
+        "UPDRS-II": [patient_dict[patient_id][5] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
+        "UPDRS-III": [patient_dict[patient_id][7] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][8] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II",
+        "UPDRS-III",
+        "UPDRS-II - walking",
+        "UPDRS-III - walking"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["Gait Speed"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "red"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("Gait Speed")
+        axes[i].set_title(f"{category} vs. Gait Speed")
+        r, p_value = pearsonr(df[category], df["Gait Speed"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+def plot_all_gait_speed_vs_updrs(patient_dict, gait_speed_dict):
+    """
+    Plots all three graphs: change in gait speed vs UPDRS, off-medication gait speed vs UPDRS,
+    and on-medication gait speed vs UPDRS.
+    """
+    plot_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="Change in Gait Speed vs. Change in UPDRS Scores")
+    plot_off_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="Off-Medication Gait Speed vs. UPDRS")
+    plot_on_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="On-Medication Gait Speed vs. UPDRS")
+    plot_both_on_off_gait_speed_vs_updrs(patient_dict, gait_speed_dict, title="On- and Off-Medication Gait Speed vs. UPDRS")
+
+def plot_both_on_off_distance_vs_updrs(patient_dict, title="On- and Off-Distance to Healthy vs. UPDRS"):
+    data = {
+        "Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][0][1] for patient_id in patient_dict.keys()],
+        # include on and off medication UPDRS scores
+        "UPDRS-II - walking": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
+        "UPDRS-III - walking": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
+        "UPDRS-II": [patient_dict[patient_id][5] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
+        "UPDRS-III": [patient_dict[patient_id][7] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][8] for patient_id in patient_dict.keys()]
+    }
+
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II",
+        "UPDRS-III",
+        "UPDRS-II - walking",
+        "UPDRS-III - walking"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(x=df[category], y=df["Distance to Healthy"], ax=axes[i], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("Distance to Healthy")
+        axes[i].set_title(f"{category} vs. Distance")
+        r, p_value = pearsonr(df[category], df["Distance to Healthy"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16)
+    plt.tight_layout()
+    plt.show()

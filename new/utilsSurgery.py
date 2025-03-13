@@ -1,0 +1,426 @@
+import torch
+import torch.nn.functional as F
+from collections import defaultdict
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+from scipy import stats
+from scipy.stats import gaussian_kde
+
+
+
+
+def compute_surgical_effect(data_loader):
+    """ Computes the average surgical effect based on pre and post kinematics. """
+    pre_data, post_data = defaultdict(list), defaultdict(list)
+
+    # Collect pre and post kinematics for each patient
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            prepost_label = metadata[i]['prepost']  # 'none', 'pre', 'post'
+
+            if patient_id.startswith('HOA'):
+                if prepost_label == 'pre':
+                    pre_data[patient_id].append(features[i])
+                elif prepost_label == 'post':
+                    post_data[patient_id].append(features[i])
+
+    # Compute the surgical effect
+    surgical_effect = []
+    valid_patients = 0
+    pre_avg_data = {}
+    post_avg_data = {}
+
+    for patient_id in pre_data.keys():
+        if patient_id in post_data:  # Ensure the patient has both pre and post data
+            pre_avg = torch.stack(pre_data[patient_id]).mean(dim=0)  # 24 × numJoints
+            post_avg = torch.stack(post_data[patient_id]).mean(dim=0)  # 24 × numJoints
+            surgical_effect.append(post_avg - pre_avg)
+            valid_patients += 1
+
+            pre_avg_data[patient_id] = pre_avg
+            post_avg_data[patient_id] = post_avg
+
+    if valid_patients > 0:
+        surgical_effect = torch.stack(surgical_effect).mean(dim=0)  # Final averaged effect
+    else:
+        surgical_effect = torch.zeros_like(features[0])  # Default to zeros if no valid patients
+
+    return surgical_effect, pre_avg_data, post_avg_data
+
+
+def compute_rmse(data_loader, surgical_effect):
+    """ Computes RMSE for each patient and returns a dictionary of RMSE values. """
+    rmse_dict = {}  # Store RMSE per patient
+    mae_dict = {}  # Store MAE per patient
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            prepost_label = metadata[i]['prepost']
+
+            if patient_id.startswith('HOA'):
+                if prepost_label == 'pre' and any(
+                        m['patientId'] == patient_id and m['prepost'] == 'post' for m in metadata):
+                    predicted_change = features[i] + surgical_effect
+                    true_post = next(features[j] for j in range(len(metadata)) if
+                                     metadata[j]['patientId'] == patient_id and metadata[j]['prepost'] == 'post')
+
+                    # Create a mask for joints that are all zero in both pre and post
+                    valid_mask = (true_post != 0) | (predicted_change != 0)  # Exclude all-zero joints
+
+                    # Apply mask before computing squared error
+                    squared_error = (predicted_change - true_post) ** 2
+                    absolute_error = torch.abs(predicted_change - true_post)
+
+                    masked_squared_error = squared_error[valid_mask]  # Keep only valid joints
+                    masked_absolute_error = absolute_error[valid_mask]  # Keep only valid joints
+
+                    if masked_squared_error.numel() > 0:  # Avoid division by zero
+                        patient_rmse = torch.sqrt(masked_squared_error.mean()).item()
+                        rmse_dict[patient_id] = patient_rmse
+
+                    if masked_absolute_error.numel() > 0:  # Avoid division by zero
+                        patient_mae = masked_absolute_error.mean().item()
+                        mae_dict[patient_id] = patient_mae
+
+    return rmse_dict, mae_dict  # Return dictionary of RMSE values per patient
+
+
+def predict_reconstruction(zTransistor, zOptim, vae, pre_avg_data, post_avg_data, device, numJoints, time_steps, epochs, verbose=False):
+    vae.eval()
+    zTransistor.train()
+
+    for epoch in range(epochs):  # Number of epochs
+        total_loss = 0
+        num_batches = 0
+
+        # Iterate over the patients in pre_avg_data
+        for patient_id in pre_avg_data.keys():
+            if patient_id in post_avg_data:
+                pre_avg = pre_avg_data[patient_id].to(device)
+                post_avg = post_avg_data[patient_id].to(device)
+
+                with torch.no_grad():  # No gradient computation needed for the encoder
+                    _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0))  # Add batch dimension
+
+                zTransistor.zero_grad()
+                mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
+
+                # Reparameterize mu_prime to get z_prime
+                z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
+
+                # Decode z_prime to get the reconstructed post data
+                xPrime_recon = vae.decoder(z_prime)
+                # Reshape xPrime_recon to match post_avg dimensions
+                xPrime_recon = xPrime_recon.view(time_steps, numJoints)  # Reshape to match target shape
+
+                valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)  # Shape: (numJoints,)
+                xPrime_recon_masked = xPrime_recon[:, valid_mask]  # Apply mask to xPrime_recon
+                post_avg_masked = post_avg[:, valid_mask]  # Apply mask to post_avg
+
+                # Compute loss in latent space (direct comparison between xPrime_recon and post_avg)
+                loss_mse = F.mse_loss(xPrime_recon_masked, post_avg_masked)  # No need to add batch dimension for post_avg
+                z_loss = torch.sqrt(loss_mse + 1e-8)  # Stability in sqrt
+
+                # Backpropagation
+                z_loss.backward()
+                zOptim.step()
+
+                total_loss += z_loss.item()
+                num_batches += 1
+
+        if verbose:
+            avg_loss = total_loss / num_batches
+            print(f"Epoch {epoch + 1}, Avg Loss: {avg_loss:.6f}")
+
+    return zTransistor
+
+def evaluate_model(zTransistor, vae, pre_avg_data, post_avg_data, device):
+    """Evaluates the model by computing RMSE for each patient."""
+    vae.eval()  # Set VAE to evaluation mode
+    zTransistor.eval()  # Set ZTransistor to evaluation mode
+
+    rmse_dict = {}  # Dictionary to store RMSE per patient
+    mae_dict = {}  # Dictionary to store MAE per patient
+
+    # Iterate over the patients in pre_avg_data
+    for patient_id in pre_avg_data.keys():
+        if patient_id in post_avg_data:
+            pre_avg = pre_avg_data[patient_id].to(device)
+            post_avg = post_avg_data[patient_id].to(device)
+
+            with torch.no_grad():  # No gradient computation needed for the encoder
+                _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0))  # Add batch dimension
+
+            mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
+
+            # Reparameterize mu_prime to get z_prime
+            z_prime = vae.reparameterization(mu_prime, log_var_pre)
+
+            # Decode z_prime to get the reconstructed post data
+            xPrime_recon = vae.decoder(z_prime)
+            xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
+
+            valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)  # Shape: (numJoints,)
+            xPrime_recon_masked = xPrime_recon[:, valid_mask]  # Apply mask to xPrime_recon
+            post_avg_masked = post_avg[:, valid_mask]  # Apply mask to post_avg
+
+            # Compute loss in latent space (direct comparison between xPrime_recon and post_avg)
+            loss_mse = F.mse_loss(xPrime_recon_masked, post_avg_masked)
+            rmse = torch.sqrt(loss_mse + 1e-8).item()  # Stability in sqrt
+
+            rmse_dict[patient_id] = rmse  # Store RMSE per patient
+
+            # Compute MAE
+            mae = F.l1_loss(xPrime_recon_masked, post_avg_masked).item()
+            mae_dict[patient_id] = mae
+
+    return rmse_dict, mae_dict  # Return RMSE values per patient
+
+def compute_stats(surgical_rmse, z_rmse_surgery, z_rmse_foundational, dataset_tag="Training"):
+    # Collect patient IDs that are common across all three dicts
+    patient_ids = set(surgical_rmse.keys()) & set(z_rmse_surgery.keys()) & set(z_rmse_foundational.keys())
+
+    # Extract corresponding RMSE values
+    paired_surgical_rmse = np.array([surgical_rmse[pid] for pid in patient_ids])
+    paired_z_rmse_surgery = np.array([z_rmse_surgery[pid] for pid in patient_ids])
+    paired_z_rmse_foundational = np.array([z_rmse_foundational[pid] for pid in patient_ids])
+
+    # Check normality for each group
+    shapiro_surgical = stats.shapiro(paired_surgical_rmse)
+    shapiro_z_surgery = stats.shapiro(paired_z_rmse_surgery)
+    shapiro_z_foundational = stats.shapiro(paired_z_rmse_foundational)
+
+    # Determine if normality holds
+    normal = (
+            shapiro_surgical.pvalue > 0.05 and
+            shapiro_z_surgery.pvalue > 0.05 and
+            shapiro_z_foundational.pvalue > 0.05
+    )
+
+    if normal:
+        # Perform one-way repeated-measures ANOVA
+        f_stat, p_value = stats.f_oneway(paired_surgical_rmse, paired_z_rmse_surgery, paired_z_rmse_foundational)
+        test_used = "One-Way Repeated-Measures ANOVA"
+    else:
+        # Perform Friedman’s test
+        f_stat, p_value = stats.friedmanchisquare(paired_surgical_rmse, paired_z_rmse_surgery,
+                                                  paired_z_rmse_foundational)
+        test_used = "Friedman Test"
+
+    print(f"{test_used}: Statistic = {f_stat:.4f}, p-value = {p_value:.4f}")
+
+    # If significant, perform post-hoc tests
+    alpha = 0.05
+    if p_value < alpha:
+        print("Significant differences found. Performing post-hoc tests...")
+
+        if normal:
+            # Paired t-tests (one-sided)
+            t_stat_1, p_1 = stats.ttest_rel(paired_z_rmse_surgery, paired_surgical_rmse, alternative='less')
+            t_stat_2, p_2 = stats.ttest_rel(paired_z_rmse_foundational, paired_surgical_rmse, alternative='less')
+            t_stat_3, p_3 = stats.ttest_rel(paired_z_rmse_foundational, paired_z_rmse_surgery, alternative='less')
+
+            print(f"Paired T-Test (Small AI Model vs Surgery): t-statistic = {t_stat_1:.4f}, p-value = {p_1:.4f}")
+            print(f"Paired T-Test (Foundational Model vs Surgery): t-statistic = {t_stat_2:.4f}, p-value = {p_2:.4f}")
+            print(
+                f"Paired T-Test (Foundational Model vs Small AI Model): t-statistic = {t_stat_3:.4f}, p-value = {p_3:.4f}")
+
+        else:
+            # Wilcoxon signed-rank tests (one-sided)
+            w_stat_1, p_1 = stats.wilcoxon(paired_z_rmse_surgery, paired_surgical_rmse, alternative='less')
+            w_stat_2, p_2 = stats.wilcoxon(paired_z_rmse_foundational, paired_surgical_rmse, alternative='less')
+            w_stat_3, p_3 = stats.wilcoxon(paired_z_rmse_foundational, paired_z_rmse_surgery, alternative='less')
+
+            print(f"Wilcoxon Test (Small AI Model vs Surgery): W-statistic = {w_stat_1:.4f}, p-value = {p_1:.4f}")
+            print(f"Wilcoxon Test (Foundational Model vs Surgery): W-statistic = {w_stat_2:.4f}, p-value = {p_2:.4f}")
+            print(
+                f"Wilcoxon Test (Foundational Model vs Small AI Model): W-statistic = {w_stat_3:.4f}, p-value = {p_3:.4f}")
+
+        # Apply Bonferroni correction for multiple comparisons
+        corrected_alpha = alpha / 3  # Three comparisons
+        print(f"Bonferroni-corrected alpha: {corrected_alpha:.4f}")
+
+        if p_1 < corrected_alpha:
+            print("Small AI Model has significantly lower RMSE than surgery control.")
+        else:
+            print("No significant reduction for Small AI Model.")
+
+        if p_2 < corrected_alpha:
+            print("Foundational Model has significantly lower RMSE than surgery control.")
+        else:
+            print("No significant reduction for Foundational Model.")
+
+        if p_3 < corrected_alpha:
+            print("Foundational Model has significantly lower RMSE than Small AI Model.")
+        else:
+            print("No significant reduction for Foundational Model.")
+
+    else:
+        print("No significant difference between the three groups.")
+
+    patient_ids = set(surgical_rmse.keys()) & set(z_rmse_foundational.keys()) & set(z_rmse_surgery.keys())
+
+    df = pd.DataFrame({
+        "Patient ID": list(patient_ids),
+        "Average Surgery": [surgical_rmse[pid] for pid in patient_ids],
+        "Hip OA Model": [z_rmse_surgery[pid] for pid in patient_ids],
+        "Foundational Model": [z_rmse_foundational[pid] for pid in patient_ids]
+    })
+
+    # Melt the DataFrame into long format for Seaborn
+    df_melted = df.melt(id_vars=["Patient ID"], var_name="Method", value_name="RMSE")
+
+    # Set Seaborn style
+    sns.set_style("whitegrid")
+
+    # Create the violin plot
+    plt.figure(figsize=(8, 6))
+    sns.violinplot(x="Method", y="RMSE", data=df_melted, inner_kws=dict(box_width=15, whis_width=2, color=".7"),
+                   hue="Method", palette=["blue", "green", "red"], legend=False, alpha=0.7)
+
+    # Add individual points (stripplot) on top of violin plot
+    # sns.stripplot(x="Method", y="RMSE", data=df_melted, color="black", alpha=0.5, jitter=True)
+
+    # Customize the plot
+    plt.title("RMSE Distribution for Surgical Control vs AI Models: " + dataset_tag, fontsize=14)
+    plt.ylabel("RMSE", fontsize=12)
+    plt.xlabel("Method", fontsize=12)
+    plt.xticks(fontsize=10, rotation=15)
+    plt.grid(axis='y', linestyle='--', alpha=0.6)
+
+    # Show the plot
+    plt.show()
+
+    # Also make a boxplot for comparison
+    plt.figure(figsize=(8, 6))
+    sns.boxplot(x="Method", y="RMSE", data=df_melted, hue="Method", palette=["blue", "green", "red"])
+    sns.stripplot(x="Method", y="RMSE", data=df_melted, color="black", alpha=0.5, jitter=True)
+    plt.title("RMSE Distribution for Surgical Control vs AI Models: " + dataset_tag, fontsize=14)
+    plt.ylabel("RMSE", fontsize=12)
+    plt.xlabel("Method", fontsize=12)
+    plt.xticks(fontsize=10)
+    plt.grid(axis='y', linestyle='--', alpha=0.6)
+    plt.show()
+
+def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, dataset_tag="Training"):
+    # distance metric will be "RMSE" or "MAE"
+    # Collect patient IDs that are common across both dicts
+    patient_ids = set(surgical_rmse.keys()) & set(z_rmse_foundational.keys())
+
+    # Extract corresponding RMSE values
+    paired_surgical_rmse = np.array([surgical_rmse[pid] for pid in patient_ids])
+    paired_z_rmse_foundational = np.array([z_rmse_foundational[pid] for pid in patient_ids])
+
+    # Perform paired t-test (one-sided)
+    t_stat, p_value = stats.ttest_rel(paired_z_rmse_foundational, paired_surgical_rmse, alternative='less')
+
+    print(f"Paired T-Test (Foundational Model vs Surgery): t-statistic = {t_stat:.4f}, p-value = {p_value:.4f}")
+
+    # Apply Bonferroni correction for multiple comparisons
+    alpha = 0.05
+    corrected_alpha = alpha / 1  # One comparison
+    print(f"Bonferroni-corrected alpha: {corrected_alpha:.4f}")
+
+    if p_value < corrected_alpha:
+        print(f"Foundational Model has significantly lower {distance_metric} than Surgery Control.")
+    else:
+        print("No significant reduction for Foundational Model.")
+
+    patient_ids = set(surgical_rmse.keys()) & set(z_rmse_foundational.keys())
+
+    df = pd.DataFrame({
+        "Patient ID": list(patient_ids),
+        "Average Surgery": [surgical_rmse[pid] for pid in patient_ids],
+        "Foundational Model": [z_rmse_foundational[pid] for pid in patient_ids]
+    })
+
+    # Melt the DataFrame into long format for Seaborn
+    df_melted = df.melt(id_vars=["Patient ID"], var_name="Method", value_name=distance_metric)
+
+    # Set Seaborn style
+    sns.set_style("whitegrid")
+
+    # Create the violin plot
+    plt.figure(figsize=(8, 6))
+    sns.violinplot(x="Method", y=distance_metric, data=df_melted, inner_kws=dict(box_width=15, whis_width=2, color=".7"),
+                   hue="Method", palette=["blue", "red"], legend=False, alpha=0.7)
+
+    # Add individual points (stripplot) on top of violin plot
+    # sns.stripplot(x="Method", y="RMSE", data=df_melted
+
+    # Customize the plot
+    plt.title(f"{distance_metric} Distribution for Surgical Control vs Foundational Model: {dataset_tag}", fontsize=14)
+    plt.ylabel("RMSE", fontsize=12)
+    plt.xlabel("Method", fontsize=12)
+    plt.xticks(fontsize=10)
+    plt.grid(axis='y', linestyle='--', alpha=0.6)
+    plt.show()
+
+    # --- 3rd Plot: Cross-Style Strip Plot with Density-Scaled Width ---
+    summary = df_melted.groupby("Method")[distance_metric].agg(["mean", "std", "count"]).reset_index()
+
+    # Compute standard error for each method
+    summary["SE"] = summary["std"] / np.sqrt(summary["count"])  # Assuming 'count' column exists
+
+    # Set width as 25% of the SE
+    scaled_widths = dict(zip(summary["Method"], 0.25 * summary["SE"]))
+
+    # Create figure
+    plt.figure(figsize=(8, 6))
+
+    # Add cross bars with SE-based width
+    for _, row in summary.iterrows():
+        method = row["Method"]
+        width = scaled_widths[method]  # Extract width
+
+        x = list(summary["Method"]).index(method)  # Convert method to an integer index
+        y = row["mean"]
+        std = row["std"]
+
+        # Vertical line (mean ± std)
+        plt.plot([x, x], [y - std, y + std], color='black', linewidth=2)
+
+        # Horizontal line (width = 25% of SE)
+        plt.plot([x - width / 2, x + width / 2], [y, y], color='black', linewidth=2)
+
+    sns.stripplot(x="Method", y=distance_metric, data=df_melted, jitter=True, alpha=0.6, hue="Method",
+                  palette=["blue", "red"])
+
+    # Styling
+    plt.title(f"Cross-Style {distance_metric} Distribution for Surgical Control vs Foundational Model: {dataset_tag}", fontsize=14)
+    plt.ylabel(distance_metric, fontsize=12)
+    plt.xlabel("Method", fontsize=12)
+    plt.xticks([0, 1], ["Average Surgery", "Foundational Model"], fontsize=10)
+    plt.grid(axis='y', linestyle='--', alpha=0.6)
+    sns.despine(trim=True)
+
+    max_y = df_melted[distance_metric].max()
+
+    # Significance threshold line position (10% higher than max)
+    bar_height = max_y * 1.1
+
+    if p_value < corrected_alpha:
+        # Draw the bar and add the asterisk
+        x1, x2 = 0, 1  # Positions of "Average Surgery" and "Foundational Model"
+        plt.plot([x1, x1, x2, x2], [bar_height, bar_height + 0.02 * max_y, bar_height + 0.02 * max_y, bar_height],
+                 color='black', lw=1.5)
+        plt.text((x1 + x2) / 2, bar_height + 0.04 * max_y, "*", ha='center', va='bottom', fontsize=14,
+                 fontweight='bold')
+        significance = True
+    else:
+        significance = False
+
+    # Show plot
+    plt.tight_layout()
+    plt.show()
+
+    return df_melted, significance
+
