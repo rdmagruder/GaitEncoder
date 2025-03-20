@@ -94,9 +94,6 @@ def load_dataset(dataset_path, joint_names):
 
 
 def split_dataset(patient_data, split_ratio=.7):
-    """
-    Split the dataset into train, validation, and test splits at the patient level.
-    """
     if round(split_ratio, 2) > 0.7:
         raise ValueError(f"Split ratio must be <= 0.70 for a 0.15 val and 0.15 test split. Received {split_ratio}")
 
@@ -265,4 +262,29 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
     print(f"Total unique patients: {unique_patients_train + unique_patients_val + unique_patients_test}")
     return train_loader, val_loader, test_loader
 
+def load_full_dataset_for_analysis(dataset_path, joint_names, batch_size=64):
+    """
+    Load a specific dataset without splitting into train/val/test for post-analysis.
+    Returns a DataLoader with all subjects included.
+    """
+    # Load all patient data
+    patient_data = load_dataset(dataset_path, joint_names)
+
+    # Collect all features and metadata
+    all_features, all_metadata = [], []
+    for patient_id, data in patient_data.items():
+        all_features.append(data["features"])
+        all_metadata.append(data["metadata"])
+
+    # Combine into a single dataset
+    full_features = np.vstack(all_features)
+    full_metadata = pd.concat(all_metadata, ignore_index=True)
+
+    # Create a DataLoader
+    full_dataset = CustomDataset(full_features, full_metadata)
+    full_loader = DataLoader(full_dataset, batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn)
+
+    print(f"Post-analysis dataset loaded with {len(full_loader)} samples from {len(full_metadata['patientId'].unique())} subjects.")
+
+    return full_loader
 

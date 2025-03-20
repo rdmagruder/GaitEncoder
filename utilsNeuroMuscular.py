@@ -1,14 +1,8 @@
-import torch
-import numpy as np
-from collections import defaultdict
 import matplotlib.pyplot as plt
 import seaborn as sns
 import pandas as pd
 import scipy.stats as stats
-
-
-# Get the average mu values for each healthy patient
-# Get average mu values for on and off medication states per patient
+import utilsTraining as uTraining
 from collections import defaultdict
 import torch
 import numpy as np
@@ -54,32 +48,14 @@ def get_NM_mu_values(vae, data_loader, device):
     return healthy_avg, FSHD_avg, DM_avg
 
 
-# Get average mu values for a healthy control group
-def get_all_healthy_mu_values(vae, data_loader, device):
-    vae.eval()
-    healthy_mu_values = []
-
-    for batch in data_loader:
-        features, metadata = batch['features'], batch['metadata']
-        features = features.to(device)
-
-        with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
-
-        for i in range(len(metadata)):
-            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
-                healthy_mu_values.append(mu[i].cpu().numpy())
-
-    return np.mean(healthy_mu_values, axis=0)
-
-
 def calculate_distance_to_healthy(healthy_mu, mu_dict):
     distance_to_healthy = {}
     for patient_id, values in mu_dict.items():
         mu = values["mu"]  # Extract the mu values
         gait_speed = values["gait_speed"]  # Extract the gait speed
         distance_to_healthy[patient_id] = {
-            "distance": np.linalg.norm(mu - healthy_mu),
+            # "distance": np.linalg.norm(mu - healthy_mu),
+            "distance": uTraining.get_mahalanobis_distance(mu, healthy_mu),
             "avg_gait_speed": gait_speed
         }
     return distance_to_healthy

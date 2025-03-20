@@ -25,6 +25,9 @@ chosen_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvi
                  'arm_add_r', 'arm_rot_r', 'elbow_flex_r', 'pro_sup_r', 'arm_flex_l', 'arm_add_l', 'arm_rot_l',
                  'elbow_flex_l', 'pro_sup_l', 'xAnkle_ips', 'yAnkle_ips', 'zAnkle_ips', 'xAnkle_contra', 'yAnkle_contra',
                  'zAnkle_contra']
+select_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+                    'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
+                    'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra']
 numJoints = len(chosen_angles)
 # Load all datasets using utilsUniversalDatasets
 print("Loading datasets...")
@@ -57,28 +60,29 @@ dataset_split_ratios = [ # Each ratio must sum to 0.85 + training (0.15) = 1
 ]
 train_loader, val_loader, test_loader = makeDataset(dataset_paths, chosen_angles, batch_size=batch_size, multiple_split_ratios=dataset_split_ratios)
 input_dim = numJoints * time_steps
+print()
 
 # %% Training Loop
-hidden_layers = [256, 64] # hidden layers for encoder and decoder
+hidden_layers = [512, 128] # hidden layers for encoder and decoder
 z_dims = 20
-dropout = 0.3
-joint_masks = 16
-timepoint_masks = .4 # percentage of timepoints to mask
-alpha = 1.3 # weight for the reconstruction loss
-beta = 4 # weight for the KL divergence
-gamma = 5 # weight for the gait speed loss
+dropout = 0.1
+joint_masks = 2
+timepoint_masks = .1 # percentage of timepoints to mask
+alpha = 32 # weight for the reconstruction loss
+beta = 2 # weight for the KL divergence
+gamma = 7 # weight for the gait speed loss
 loss_type = "MAE"
-scale_cache = alpha, beta, gamma, loss_type # testing .5, 4, 4
+scale_cache = alpha, beta, gamma, loss_type
 c_gs = 1
 use_regression = True
 
-num_epochs = 300
-learning_rate = 5e-4
+num_epochs = 750
+learning_rate = 1e-4
 weight_decay = 1e-6
 zTrans_epochs = 30
 
 model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
-                                       num_masked=joint_masks, timepoint_mask=timepoint_masks).to(device)
+                                       num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression).to(device)
 optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
 
@@ -86,8 +90,25 @@ train_losses, val_losses = uTraining.train_vae(model, optimizer, train_loader, v
 # Plot the losses
 uModels.plot_losses(train_losses, val_losses)
 
-# %% Plot Reconstructions
+# %% Analyse Reconstructions
 uTraining.plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, 16)
+print()
+uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'ankle_angle_ips')
+uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'ankle_angle_contra')
+uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'knee_angle_ips')
+uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'knee_angle_contra')
+uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'hip_flexion_ips')
+uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'hip_flexion_contra')
+
+print()
+train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, chosen_angles, select_angles)
+uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, chosen_angles, chosen_angles)
+
+print()
+uTraining.get_peak_angle(model, train_loader, device, chosen_angles.index('knee_angle_ips'), True)
+uTraining.get_peak_angle(model, val_loader, device, chosen_angles.index('knee_angle_ips'), True)
+uTraining.get_peak_angle(model, train_loader, device, chosen_angles.index('knee_angle_contra'), True)
+uTraining.get_peak_angle(model, val_loader, device, chosen_angles.index('knee_angle_contra'), True)
 
 # %% Scatterplot of distance vs actual gait speed
 
@@ -257,7 +278,7 @@ kmeans_dict_val, all_mu_values_val, predicted_labels_val, true_labels_val = uPD.
 
 # %% compute on/off distance
 parkinsons_metadata_path = r"C:/Users/MoBL2/DATA/Boari/Metadata.xlsx"
-healthy_mu_values = uPD.get_healthy_mu_values(model, train_loader, device)
+healthy_mu_values = uTraining.healthy_mu_values(model, train_loader, device)
 prepost_mu_values = uPD.get_prepost_mu_values(model, parkinsons_train_loader, device)
 prepost_mu_values_val = uPD.get_prepost_mu_values(model, parkinsons_val_loader, device)
 prepost_mu_values_test = uPD.get_prepost_mu_values(model, parkinsons_test_loader, device)
@@ -308,7 +329,7 @@ healthy_mu_avg_val, FSHD_mu_avg_val, DM_mu_avg_val = uNM.get_NM_mu_values(model,
 healthy_mu_avg_test, FSHD_mu_avg_test, DM_mu_avg_test = uNM.get_NM_mu_values(model, NM_test_loader, device)
 
 # Get general healthy mu
-ALL_healthy_mu = uNM.get_all_healthy_mu_values(model, train_loader, device)
+ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader, device)
 
 # Calculate distances
 healthy_distance_train = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_avg_train)

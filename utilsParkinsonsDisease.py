@@ -9,6 +9,10 @@ from matplotlib.colors import ListedColormap
 import pandas as pd
 import seaborn as sns
 from scipy.stats import pearsonr
+import utilsTraining as uTraining
+from sklearn.linear_model import Lasso
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import KFold
 
 
 # Get mu values (latent space representations) and pre/post labels
@@ -92,25 +96,6 @@ def visualize_pca(all_mu_values, all_labels, title="PCA Visualization of K-Means
     plt.ylabel("PCA Component 2")
     plt.show()
 
-
-# Get average mu values for a healthy control group
-def get_healthy_mu_values(vae, data_loader, device):
-    vae.eval()
-    healthy_mu_values = []
-
-    for batch in data_loader:
-        features, metadata = batch['features'], batch['metadata']
-        features = features.to(device)
-
-        with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
-
-        for i in range(len(metadata)):
-            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
-                healthy_mu_values.append(mu[i].cpu().numpy())
-
-    return np.mean(healthy_mu_values, axis=0)
-
 # Get average mu values for on and off medication states per patient
 def get_prepost_mu_values(vae, data_loader, device):
     vae.eval()
@@ -144,8 +129,10 @@ def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict):
     delta_distances = {}
 
     for patient_id, (off_mu, on_mu) in prepost_mu_dict.items():
-        off_distance = np.linalg.norm(healthy_mu - off_mu)
-        on_distance = np.linalg.norm(healthy_mu - on_mu)
+        # off_distance = np.linalg.norm(healthy_mu - off_mu)
+        # on_distance = np.linalg.norm(healthy_mu - on_mu)
+        off_distance = uTraining.get_mahalanobis_distance(off_mu, healthy_mu)
+        on_distance = uTraining.get_mahalanobis_distance(on_mu, healthy_mu)
         distances[patient_id] = (off_distance, on_distance)
 
         delta_distances[patient_id] = off_distance - on_distance
@@ -599,3 +586,44 @@ def plot_both_on_off_distance_vs_updrs(patient_dict, title="On- and Off-Distance
     plt.suptitle(title, fontsize=16)
     plt.tight_layout()
     plt.show()
+
+
+def lasso_leave4out_cv(data_dict, alpha=0.1):
+    """
+    Perform Lasso regression with Leave-4-Patients-Out CV.
+
+    Args:
+        data_dict (dict): {patient_id: [(off_mu, on_mu), UPDRS_III_walking_off, ...]}
+        alpha (float): Regularization strength for Lasso.
+
+    Returns:
+        float: Mean Pearson correlation across folds.
+    """
+    # Extract patient IDs, features (off_mu), and targets (UPDRS-III walking OFF)
+    patient_ids = np.array(list(data_dict.keys()))
+    X = np.array([data_dict[pid][0][0] for pid in patient_ids])  # off_mu
+    y = np.array([data_dict[pid][3] for pid in patient_ids])  # UPDRS-III walking OFF
+
+    # Standardize features
+    scaler = StandardScaler()
+    X = scaler.fit_transform(X)
+
+    # Create 5-fold Leave-4-Patients-Out split
+    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+    correlations = []
+
+    for train_idx, test_idx in kf.split(patient_ids):
+        X_train, X_test = X[train_idx], X[test_idx]
+        y_train, y_test = y[train_idx], y[test_idx]
+
+        # Fit Lasso regression
+        model = Lasso(alpha=alpha)
+        model.fit(X_train, y_train)
+
+        # Predict and evaluate
+        y_pred = model.predict(X_test)
+        corr, _ = pearsonr(y_test, y_pred)
+        correlations.append(corr)
+
+    return np.mean(correlations)

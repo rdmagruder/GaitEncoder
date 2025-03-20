@@ -86,6 +86,45 @@ class VariationalAutoEncoder(nn.Module):
 
         return x_recon, z, mu, log_var, pred_gait_speed
 
+class BiLSTM_VariationalAutoEncoder(nn.Module):
+    def __init__(self, input_dim, hidden_layers, z_dims, lstm_dim, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False):
+        super(BiLSTM_VariationalAutoEncoder, self).__init__()
+        self.lstm = nn.LSTM(input_dim//24, lstm_dim, num_layers=1, batch_first=True, bidirectional=True)
+        self.encoder = Encoder(int(lstm_dim*48), hidden_layers, z_dims, dropout)
+        self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
+        self.num_masked = num_masked
+        self.timepoint_mask = timepoint_mask
+        self.c_gs = c_gs
+        self.gait_speed_regressor = nn.Linear(z_dims, 1)
+        self.use_gs_regressor = use_gs_regressor
+
+    def reparameterization(self, mu, log_var):
+        std = torch.exp(0.5 * log_var)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def forward(self, x):
+        if self.training:
+            x = mask_joint_timeseries(x, num_masked=self.num_masked)
+            x = mask_timepoints(x, timepoint_mask=self.timepoint_mask)
+
+        x, _ = self.lstm(x)
+
+        x = x.contiguous().view(x.shape[0], -1)
+        mu, log_var = self.encoder(x)
+        z = self.reparameterization(mu, log_var)
+        x_recon = self.decoder(z)
+
+        # Gait speed distance
+        norm_z_distance = torch.norm(mu, p=2, dim=1) / torch.sqrt(torch.tensor(mu.shape[1], device=mu.device, dtype=mu.dtype))
+
+        if self.use_gs_regressor:
+            pred_gait_speed = self.gait_speed_regressor(mu).squeeze(-1)
+        else:
+            pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
+
+        return x_recon, z, mu, log_var, pred_gait_speed
+
 def GS_loss(pred_gait_speed, gait_speed):#L2 loss
     return torch.mean((pred_gait_speed - gait_speed)**2)
 
@@ -94,18 +133,7 @@ def KL_divergence(mu, log_var):
     return -0.5 * torch.sum(1 + log_var - mu.pow(2) - log_var.exp()) / mu.numel()
 
 
-def Recon_loss(x_recon, x, loss_type="MSE"):
-    """
-    Computes reconstruction loss with masking.
-
-    Parameters:
-        x_recon (torch.Tensor): Reconstructed input.
-        x (torch.Tensor): Ground truth input.
-        loss_type (str): "MSE" for mean squared error, "RMSE" for root mean squared error, "MAE" for mean absolute error.
-
-    Returns:
-        torch.Tensor: Computed loss value.
-    """
+def Recon_loss_old(x_recon, x, loss_type="MSE"):
     mask = torch.ones_like(x)
     variance_per_joint = torch.var(x, dim=(0,1), keepdim=True)
     locked_mask = variance_per_joint < 1e-6
@@ -124,6 +152,19 @@ def Recon_loss(x_recon, x, loss_type="MSE"):
 
     return loss
 
+def Recon_loss(x_recon, x, loss_type="MSE"): # About 40% faster than the old version
+    mask = torch.var(x, dim=(0,1), keepdim=True) >= 1e-6  # Compute mask directly
+    masked_elements = mask.sum().clamp(min=1)  # Avoid zero division
+
+    diff = (x_recon - x) * mask  # Apply mask once
+    if loss_type == "MAE":
+        loss = torch.sum(diff.abs()) / masked_elements
+    elif loss_type == "RMSE":
+        loss = torch.sqrt(torch.sum(diff ** 2) / masked_elements)
+    else:  # MSE
+        loss = torch.sum(diff ** 2) / masked_elements
+
+    return loss
 
 def loss_function(x_recon, x, mu, log_var, pred_gait_speed, gait_speed, cache = (1, 1, 1, "MAE")):
     alpha, beta, gamma, loss_type = cache
@@ -135,42 +176,6 @@ def loss_function(x_recon, x, mu, log_var, pred_gait_speed, gait_speed, cache = 
     updated_cache = (recon_loss, kl_loss, gs_loss)
 
     return alpha*recon_loss + beta*kl_loss + gamma*gs_loss, updated_cache
-
-class BiLSTM_VAE(nn.Module):
-    def __init__(self, input_dim, hidden_layers, z_dims, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1):
-        super(BiLSTM_VAE, self).__init__()
-        self.input_dim = input_dim
-        self.num_joints = input_dim // 24
-        self.bilstm = nn.LSTM(self.num_joints, hidden_layers[0], num_layers=1, dropout=dropout, batch_first=True, bidirectional=True)
-        self.encoder = Encoder(hidden_layers[0]*2, hidden_layers[1:], z_dims, dropout)
-        self.decoder = Decoder(z_dims, list(reversed(hidden_layers[1:])), input_dim, dropout)
-        self.num_masked = num_masked
-        self.timepoint_mask = timepoint_mask
-        self.c_gs = c_gs
-
-    def reparameterization(self, mu, log_var):
-        std = torch.exp(0.5 * log_var)
-        eps = torch.randn_like(std)
-        return mu + eps * std
-
-    def forward(self, x):
-        if self.training:
-            x = mask_joint_timeseries(x, num_masked=self.num_masked)
-            x = mask_timepoints(x, timepoint_mask=self.timepoint_mask)
-
-        lstm_out, _ = self.bilstm(x)
-        lstm_out = lstm_out[:, -1, :]
-        # lstm_out = lstm_out.view(lstm_out.shape[0], -1)
-
-        mu, log_var = self.encoder(lstm_out)
-        z = self.reparameterization(mu, log_var)
-        x_recon = self.decoder(z)
-
-        # Gait speed prediction
-        norm_z_distance = torch.norm(mu, p=2, dim=1) / torch.sqrt(torch.tensor(mu.shape[1], device=mu.device, dtype=mu.dtype))
-        pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
-
-        return x_recon, z, mu, log_var, pred_gait_speed
 
 def mask_joint_timeseries(x, num_masked):
     batch_size, time, features = x.shape

@@ -1,3 +1,5 @@
+from tabnanny import verbose
+
 import torch
 import utilsModels as uModels
 import numpy as np
@@ -6,6 +8,7 @@ from scipy.optimize import curve_fit
 from scipy.stats import linregress
 import umap.umap_ as umap
 import seaborn as sns
+from scipy.spatial.distance import mahalanobis
 
 
 # Define training loop function
@@ -507,3 +510,121 @@ def plot_latent_space_all_disorders(model, data_loader, device, verbose=True):
             plot_latent_space(mu_all, labels_all, title='Latent Space Representation of Healthy and Pathological Gait')
 
         return mu_all, labels_all
+
+
+# Define function to get peak knee flexion angles and reconstructed peak knee flexion angles
+def get_peak_angle(model, data_loader, device, joint, verbose=False):
+    model.eval()
+    peak_angles = []
+    recon_peak_angles = []
+    with torch.no_grad():
+        for batch in data_loader:
+            data = batch['features'].float().to(device)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon = x_recon.view(data.shape)
+            data = data.cpu().numpy()
+            x_recon = x_recon.cpu().numpy()
+            peak_angle = np.max(data[:, :, joint], axis=1)
+            recon_peak_angle = np.max(x_recon[:, :, joint], axis=1)
+            peak_angles.extend(peak_angle)
+            recon_peak_angles.extend(recon_peak_angle)
+
+    if verbose:  # Print the mean ± standard deviation of the peak angles
+        peak_angles = np.array(peak_angles)
+        recon_peak_angles = np.array(recon_peak_angles)
+
+        print(f"Peak Angle (Original): {peak_angles.mean():.2f} ± {peak_angles.std():.2f}")
+        print(f"Peak Angle (Reconstructed): {recon_peak_angles.mean():.2f} ± {recon_peak_angles.std():.2f}")
+
+        # Scatterplot with regression line
+        plt.figure(figsize=(8, 6))
+        sns.regplot(x=peak_angles, y=recon_peak_angles, scatter_kws={'alpha': 0.5}, line_kws={'color': 'red'})
+
+        plt.xlabel("Peak Angle (Original)")
+        plt.ylabel("Peak Angle (Reconstructed)")
+        plt.title("Peak Angle vs. Reconstructed Peak Angle")
+
+        plt.grid(True)
+        plt.tight_layout()
+        plt.show()
+
+    return np.array(peak_angles), np.array(recon_peak_angles)
+
+
+# Get average mu values for a healthy control group
+def healthy_mu_values(vae, data_loader, device):
+    vae.eval()
+    healthy_mu_values = []
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features)
+
+        for i in range(len(metadata)):
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
+                healthy_mu_values.append(mu[i].cpu().numpy())
+
+    return np.array(healthy_mu_values)
+
+# Define function to determine average number of standard deviations from the mean healthy mu value
+def get_mahalanobis_distance(patient_mu_value, healthy_mu_values):
+    # Compute the mean and covariance of the healthy mu values
+    healthy_mu_mean = np.mean(healthy_mu_values, axis=0)
+    cov_matrix = np.cov(healthy_mu_values, rowvar=False)
+
+    # Compute the inverse covariance matrix (handle singular case)
+    inv_cov = np.linalg.pinv(cov_matrix)
+
+    return mahalanobis(patient_mu_value.flatten(), healthy_mu_mean.flatten(), inv_cov)
+
+
+# Define function to print MAE of specific joint reconstructions
+def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint_names, joint, verbose=True):
+    model.eval()
+    mae_values = []
+    val_values = []
+    with torch.no_grad():
+        for batch in data_loader:
+            data = batch['features'].float().to(device)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon = x_recon.view(data.shape)
+            data = data.cpu().numpy()
+            x_recon = x_recon.cpu().numpy()
+            mae = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
+            mae_values.extend(mae)
+
+        for batch in val_loader:
+            data = batch['features'].float().to(device)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon = x_recon.view(data.shape)
+            data = data.cpu().numpy()
+            x_recon = x_recon.cpu().numpy()
+            val = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
+            val_values.extend(val)
+
+    mae_values = np.array(mae_values)
+    val_values = np.array(val_values)
+    if verbose:
+        print(f"Training MAE for {joint}: {mae_values.mean():.2f} ± {mae_values.std():.2f}")
+        print(f"Validation MAE for {joint}: {val_values.mean():.2f} ± {val_values.std():.2f}")
+
+    return mae_values, val_values
+
+# Define function to print MAE of a list of joint reconstructions
+def print_joint_reconstruction_mae_list(model, data_loader, val_loader, device, joint_names, joints):
+    mae_values = []
+    val_values = []
+    for joint in joints:
+        mae, val = print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint_names, joint, verbose=False)
+        mae_values.append(mae)
+        val_values.append(val)
+
+    mae_values = np.array(mae_values)
+    val_values = np.array(val_values)
+    print(f"Training MAE for subset of joints: {mae_values.mean():.2f} ± {mae_values.std():.2f}")
+    print(f"Validation MAE for subset of joints: {val_values.mean():.2f} ± {val_values.std():.2f}")
+
+    return mae_values.mean(), val_values.mean()
