@@ -9,14 +9,22 @@ from scipy.stats import zscore
 import matplotlib.pyplot as plt
 import torch
 
-
 class CustomDataset(Dataset):
     """
     Custom Dataset to hold features, labels, and metadata for post-analysis.
     """
-    def __init__(self, features, metadata):
+    def __init__(self, features, metadata, mask):
         self.features = np.concatenate(features, axis=0)
         self.metadata = metadata.reset_index(drop=True)
+        self.mask = []
+        stride_start = 0
+        for i in range(len(mask)):
+            num_strides = features[i].shape[0]
+            mask[i] = mask[i][0,:]
+            repeated_mask = np.repeat(mask[i][None, :], num_strides, axis=0)
+            self.mask.append(repeated_mask)
+            stride_start += num_strides
+        self.mask = np.concatenate(self.mask, axis=0)
 
     def __len__(self):
         return len(self.features)
@@ -24,7 +32,8 @@ class CustomDataset(Dataset):
     def __getitem__(self, idx):
         return {
             'features': torch.tensor(self.features[idx], dtype=torch.float32),
-            'metadata': self.metadata.iloc[idx].to_dict()
+            'metadata': self.metadata.iloc[idx].to_dict(),
+            'mask': torch.tensor(self.mask[idx], dtype=torch.float32)
         }
 
 
@@ -53,7 +62,7 @@ def load_subject_data(subject_folder):
 
 def load_dataset(dataset_path, joint_names):
     # Initialize a defaultdict to group data by patientId
-    patient_data = defaultdict(lambda: {"features": [], "metadata": []})
+    patient_data = defaultdict(lambda: {"features": [], "metadata": [], "masks": []})
 
     # Define columns to exclude
     exclude_columns = {"knee_angle_r_beta", "knee_angle_l_beta"}
@@ -73,13 +82,16 @@ def load_dataset(dataset_path, joint_names):
                     if col not in joint_names:
                         masked_features[col] = 0
 
-                # Reshape features to 3D: (n_strides, 24, n_features)
                 n_strides = len(masked_features) // 24
                 reshaped_features = masked_features.values.reshape(n_strides, 24, -1)
 
-                # Append data for the same patientId
+                # Compute mask once
+                variance_per_joint = np.var(reshaped_features, axis=(0, 1))
+                mask = (variance_per_joint >= 1e-6).astype(np.float32)  # Convert to float tensor
+
                 patient_data[patient_id]["features"].append(reshaped_features)
                 patient_data[patient_id]["metadata"].append(metadata)
+                patient_data[patient_id]["masks"].append(mask)
 
             except Exception as e:
                 print(f"Error loading data for {subject_folder}: {e}")
@@ -89,6 +101,7 @@ def load_dataset(dataset_path, joint_names):
         # Concatenate all features and metadata for the patient
         data["features"] = np.vstack(data["features"])
         data["metadata"] = pd.concat(data["metadata"], ignore_index=True)
+        data["mask"] = np.vstack(data["masks"])
 
     return patient_data
 
@@ -111,12 +124,13 @@ def split_dataset(patient_data, split_ratio=.7):
 
     # Collect data for splits
     def collect_data(patient_ids):
-        features, metadata = [], []
+        features, metadata, masks = [], [], []
         for patient_id in patient_ids:
             data = patient_data[patient_id]
             features.append(data["features"])
             metadata.append(data["metadata"])
-        return features, pd.concat(metadata, ignore_index=True)
+            masks.append(data["mask"])
+        return features, pd.concat(metadata, ignore_index=True), masks
 
     train_data = collect_data(train_ids)
     val_data = collect_data(val_ids)
@@ -127,15 +141,16 @@ def split_dataset(patient_data, split_ratio=.7):
 def custom_collate_fn(batch):
     features = torch.stack([b['features'] for b in batch])
     metadata = [b['metadata'] for b in batch]
-    return {'features': features, 'metadata': metadata}
+    mask = torch.stack([b['mask'] for b in batch])
+    return {'features': features, 'metadata': metadata, 'mask': mask}
 
 def create_dataloaders(train_data, val_data, test_data, batch_size=64):
     """
     Create DataLoaders for train, validation, and test splits.
     """
-    train_loader = DataLoader(CustomDataset(*train_data), batch_size=batch_size, shuffle=True, collate_fn=custom_collate_fn)
-    val_loader = DataLoader(CustomDataset(*val_data), batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn)
-    test_loader = DataLoader(CustomDataset(*test_data), batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn)
+    train_loader = DataLoader(CustomDataset(*train_data), batch_size=batch_size, shuffle=True, collate_fn=custom_collate_fn, pin_memory=True)
+    val_loader = DataLoader(CustomDataset(*val_data), batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn, pin_memory=True)
+    test_loader = DataLoader(CustomDataset(*test_data), batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn, pin_memory=True)
 
     return train_loader, val_loader, test_loader
 
@@ -188,12 +203,15 @@ def plot_all_joint_angles_with_outliers(data, joint_names, participant_id, pca_o
 def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multiple_split_ratios=None):
     all_train_features = []
     all_train_metadata = []
+    all_train_masks = []
 
     all_val_features = []
     all_val_metadata = []
+    all_val_masks = []
 
     all_test_features = []
     all_test_metadata = []
+    all_test_masks = []
 
     if multiple_split_ratios is not None:
         assert len(multiple_split_ratios) == len(dataset_paths), "Length of split ratios must match the number of datasets."
@@ -210,18 +228,21 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
         train_data, val_data, test_data = split_dataset(patient_data, current_split_ratio)
 
         # Separate features and metadata
-        train_features, train_metadata = train_data
-        val_features, val_metadata = val_data
-        test_features, test_metadata = test_data
+        train_features, train_metadata, train_masks = train_data
+        val_features, val_metadata, val_masks = val_data
+        test_features, test_metadata, test_masks = test_data
 
         all_train_features.extend(train_features)
         all_train_metadata.append(train_metadata)  # Keep DataFrame intact
+        all_train_masks.extend(train_masks)
 
         all_val_features.extend(val_features)
         all_val_metadata.append(val_metadata)
+        all_val_masks.extend(val_masks)
 
         all_test_features.extend(test_features)
         all_test_metadata.append(test_metadata)
+        all_test_masks.extend(test_masks)
 
     # Concatenate metadata at the end
     final_train_metadata = pd.concat(all_train_metadata, ignore_index=True)
@@ -229,13 +250,9 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
     final_test_metadata = pd.concat(all_test_metadata, ignore_index=True)
 
     # Combine features and metadata for loaders
-    final_train_data = (all_train_features, final_train_metadata)
-    final_val_data = (all_val_features, final_val_metadata)
-    final_test_data = (all_test_features, final_test_metadata)
-
-    # random.shuffle(all_train_data)
-
-
+    final_train_data = (all_train_features, final_train_metadata, all_train_masks)
+    final_val_data = (all_val_features, final_val_metadata, all_val_masks)
+    final_test_data = (all_test_features, final_test_metadata, all_test_masks)
 
     # Create dataloaders
     print("Creating DataLoaders...")
@@ -262,7 +279,9 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
     print(f"Total unique patients: {unique_patients_train + unique_patients_val + unique_patients_test}")
     return train_loader, val_loader, test_loader
 
-def load_full_dataset_for_analysis(dataset_path, joint_names, batch_size=64):
+
+
+def makeDataset_no_split(dataset_path, joint_names, batch_size=64):
     """
     Load a specific dataset without splitting into train/val/test for post-analysis.
     Returns a DataLoader with all subjects included.
@@ -270,21 +289,51 @@ def load_full_dataset_for_analysis(dataset_path, joint_names, batch_size=64):
     # Load all patient data
     patient_data = load_dataset(dataset_path, joint_names)
 
-    # Collect all features and metadata
-    all_features, all_metadata = [], []
+    # Collect all features, metadata, and masks
+    all_features, all_metadata, all_masks = [], [], []
     for patient_id, data in patient_data.items():
-        all_features.append(data["features"])
-        all_metadata.append(data["metadata"])
+        all_features.append(data["features"])  # Keep as list for `CustomDataset`
+        all_metadata.append(data["metadata"])  # Metadata remains a DataFrame
+        all_masks.append(data["mask"])  # Keep as list for `CustomDataset`
 
-    # Combine into a single dataset
-    full_features = np.vstack(all_features)
+    # Concatenate metadata properly
     full_metadata = pd.concat(all_metadata, ignore_index=True)
 
     # Create a DataLoader
-    full_dataset = CustomDataset(full_features, full_metadata)
+    full_dataset = CustomDataset(all_features, full_metadata, all_masks)
     full_loader = DataLoader(full_dataset, batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn)
 
-    print(f"Post-analysis dataset loaded with {len(full_loader)} samples from {len(full_metadata['patientId'].unique())} subjects.")
+    # Print summary
+    num_samples = len(full_dataset)
+    num_subjects = len(full_metadata['patientId'].unique())
+    print(f"Post-analysis dataset loaded with {num_samples} samples from {num_subjects} subjects.")
 
     return full_loader
 
+def compute_normalization_from_dataloader(dataloader):
+    all_data = []
+    for batch in dataloader:
+        all_data.append(batch['features'])
+    all_data = torch.cat(all_data, dim=0)
+
+    mean = all_data.mean(dim=0)
+    std = all_data.std(dim=0)
+
+    return mean, std
+
+def unnormalize_data(data, mean, std):
+    return data * std + mean
+
+def normalize_data(data, mean, std):
+    data = data - mean
+    data = data / std
+    return data
+
+def save_normalization_params(mean, std, filepath):
+    torch.save({
+        'mean': mean,
+        'std': std
+    }, filepath)
+def load_normalization_params(filepath):
+    params = torch.load(filepath)
+    return params['mean'], params['std']

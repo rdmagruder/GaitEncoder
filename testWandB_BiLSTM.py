@@ -72,22 +72,23 @@ sweep_config = {
 
     'parameters': {
         'hidden_layers': {
-            'values': [[512, 128], [256, 128, 64], [500, 400, 300, 200, 100]]
+            'values': [[512, 128], [256, 128, 64], [512, 256, 128, 64], [256, 128, 64, 32], [256, 64]]
         },
-        'z_dims': {'values': [20, 32]},
-        'LSTM_dims': {'values': [20, 64, 128]},
+        'z_dims': {'value': 20},
+        'LSTM_dims': {'values': [20, 40, 64]},
+        'LSTM_layers': {'values': [1, 2, 4, 8]},
 
-        'dropout': {'values': [0.1, 0.3]},
-        'joint_masks': {'values': [2, 8, 16]},
-        'timepoint_masks': {'values': [0.1, 0.2, 0.4]},
+        'dropout': {'values': [0.2, 0.3, 0.4]},
+        'joint_masks': {'values': [2, 4]},
+        'timepoint_masks': {'values': [0.1, 0.2, 0.3]},
 
-        'alpha': {'values': [2, 8, 32]}, # Weight for reconstruction loss
-        'beta': {'values': [2, 6]}, # Weight for KL divergence
-        'gamma': {'values': [3, 7]}, # Weight for gait speed loss
+        'alpha': {'values': [4, 8, 12, 16]}, # Weight for reconstruction loss
+        'beta': {'values': [1, 2, 4]}, # Weight for KL divergence
+        'gamma': {'values': [1, 3, 5, 7]}, # Weight for gait speed loss
         'use_regression': {'value': True},
 
-        'num_epochs': {'values': [400, 512, 750]},
-        'learning_rate': {'values': [1e-3, 1e-4, 1e-5]},
+        'num_epochs': {'value': 750},
+        'learning_rate': {'values': [5e-3, 1e-3, 5e-4]},
         'weight_decay': {'value': 1e-6},
     }
 }
@@ -104,6 +105,7 @@ def sweep():
     hidden_layers = wandb.config.hidden_layers
     z_dims = wandb.config.z_dims
     lstm_dim = wandb.config.LSTM_dims
+    lstm_layers = wandb.config.LSTM_layers
     dropout = wandb.config.dropout
     joint_masks = wandb.config.joint_masks
     timepoint_masks = wandb.config.timepoint_masks
@@ -119,7 +121,7 @@ def sweep():
     scale_cache = alpha, beta, gamma, loss_type
 
     # Create the model
-    model = uModels.BiLSTM_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, lstm_dim, dropout=dropout,
+    model = uModels.BiLSTM_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, lstm_dim, lstm_layers, dropout=dropout,
                                            num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 

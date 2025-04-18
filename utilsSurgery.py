@@ -7,6 +7,7 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 from scipy import stats
 from scipy.stats import gaussian_kde
+from utils import numpy_to_storage, lowpass_filter
 
 
 
@@ -52,6 +53,61 @@ def compute_surgical_effect(data_loader):
 
     return surgical_effect, pre_avg_data, post_avg_data
 
+# Define function to get a random post surgical stride and the surgical prediction from the saved data, save it to a mot file and print the metadata
+def save_random_post_stride(surgical_effect, pre_avg_data, post_avg_data, savepath, savepath_genSurg, savepath_predicted, vae, zTransistor, joints, device):
+    # Get a random patient ID from the pre_avg_data
+    patient_id = np.random.choice(list(pre_avg_data.keys()))
+    pre_avg = pre_avg_data[patient_id]
+    post_avg = post_avg_data[patient_id]
+
+    # Generate the surgical post data
+    surgical_post = pre_avg + surgical_effect
+
+    # Reconstruct the post data using the VAE
+    with torch.no_grad():
+        _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0).to(device))
+        mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
+        z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
+
+        xPrime_recon = vae.decoder(z_prime)
+        xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
+        # Apply the unnormalization
+        xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean
+        xPrime_recon = xPrime_recon.cpu().numpy().squeeze()
+        post_avg = post_avg.cpu().numpy().squeeze()
+        surgical_post = surgical_post.cpu().numpy().squeeze()
+        pre_avg = pre_avg.cpu().numpy().squeeze()
+        # Keep the number of joints columns
+        pre_avg = pre_avg[:, :len(joints)]
+        post_avg = post_avg[:, :len(joints)]
+        surgical_post = surgical_post[:, :len(joints)]
+        xPrime_recon = xPrime_recon[:, :len(joints)]
+
+    # Get the sampleing frequency
+    stride_time = pre_avg[:, 1]
+    time_diff = np.diff(stride_time)
+    sample_time = np.mean(time_diff)
+    fs = 1 / sample_time
+    print(f"Sampling Frequency: {fs} Hz")
+    print(f"Patient ID: {patient_id}")
+
+    # Apply low-pass filter
+    surgical_post = lowpass_filter(surgical_post, cutoff_cycles=2, num_samples=24)
+    xPrime_recon = lowpass_filter(xPrime_recon, cutoff_cycles=2, num_samples=24)
+    post_avg = lowpass_filter(post_avg, cutoff_cycles=2, num_samples=24)
+    # Rename joints when ending in _ips to _r and _contra to _l
+    joints = [joint.replace('_ips', '_r').replace('_contra', '_l') for joint in joints]
+
+    # Override the recon time to actual
+    surgical_post[:, 0] = stride_time
+    xPrime_recon[:, 0] = stride_time
+    post_avg[:, 0] = stride_time
+
+
+    # Save the stride data to a mot file
+    numpy_to_storage(joints, xPrime_recon, savepath_predicted, datatype='IK')
+    numpy_to_storage(joints, surgical_post, savepath_genSurg, datatype='IK')
+    numpy_to_storage(joints, post_avg, savepath, datatype='IK')
 
 def compute_rmse(data_loader, surgical_effect):
     """ Computes RMSE for each patient and returns a dictionary of RMSE values. """
@@ -118,16 +174,19 @@ def predict_reconstruction(zTransistor, zOptim, vae, pre_avg_data, post_avg_data
 
                 # Decode z_prime to get the reconstructed post data
                 xPrime_recon = vae.decoder(z_prime)
-                # Reshape xPrime_recon to match post_avg dimensions
-                xPrime_recon = xPrime_recon.view(time_steps, numJoints)  # Reshape to match target shape
+                xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
+                xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean  # Unnormalize the data
+
 
                 valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)  # Shape: (numJoints,)
                 xPrime_recon_masked = xPrime_recon[:, valid_mask]  # Apply mask to xPrime_recon
                 post_avg_masked = post_avg[:, valid_mask]  # Apply mask to post_avg
 
                 # Compute loss in latent space (direct comparison between xPrime_recon and post_avg)
-                loss_mse = F.mse_loss(xPrime_recon_masked, post_avg_masked)  # No need to add batch dimension for post_avg
-                z_loss = torch.sqrt(loss_mse + 1e-8)  # Stability in sqrt
+                # loss_mse = F.mse_loss(xPrime_recon_masked, post_avg_masked)  # No need to add batch dimension for post_avg
+                # z_loss = torch.sqrt(loss_mse + 1e-8)  # Stability in sqrt
+                loss_mae = F.l1_loss(xPrime_recon_masked, post_avg_masked)  # MAE loss
+                z_loss = loss_mae + 1e-8
 
                 # Backpropagation
                 z_loss.backward()
@@ -167,6 +226,7 @@ def evaluate_model(zTransistor, vae, pre_avg_data, post_avg_data, device):
             # Decode z_prime to get the reconstructed post data
             xPrime_recon = vae.decoder(z_prime)
             xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
+            xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean  # Unnormalize the data
 
             valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)  # Shape: (numJoints,)
             xPrime_recon_masked = xPrime_recon[:, valid_mask]  # Apply mask to xPrime_recon

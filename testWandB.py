@@ -1,6 +1,5 @@
 # %% Imports
-
-from utilsUniversalDatasets import makeDataset
+from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_from_dataloader
 import utilsModels as uModels
 import torch
 import utilsTraining as uTraining
@@ -12,7 +11,7 @@ print("Device:", device)
 # Parameters
 batch_size = 64
 time_steps = 24
-chosen_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+all_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                  'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
                  'subtalar_angle_ips', 'mtp_angle_ips', 'hip_flexion_contra', 'hip_adduction_contra',
                  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
@@ -20,17 +19,26 @@ chosen_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvi
                  'arm_add_r', 'arm_rot_r', 'elbow_flex_r', 'pro_sup_r', 'arm_flex_l', 'arm_add_l', 'arm_rot_l',
                  'elbow_flex_l', 'pro_sup_l', 'xAnkle_ips', 'yAnkle_ips', 'zAnkle_ips', 'xAnkle_contra', 'yAnkle_contra',
                  'zAnkle_contra']
-select_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+whole_body_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
+                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra',
+                 'ankle_angle_contra', 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_r',
+                 'arm_add_r', 'arm_rot_r', 'elbow_flex_r', 'pro_sup_r', 'arm_flex_l', 'arm_add_l', 'arm_rot_l',
+                 'elbow_flex_l', 'pro_sup_l']
+lower_body_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                     'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
                     'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra']
-numJoints = len(chosen_angles)
+
+analysis_angles = whole_body_angles
+
+numJoints = len(all_angles)
 # Load all datasets using utilsUniversalDatasets
 print("Loading datasets...")
 dataset_paths = [
     r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_processed_healthy",
     r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed_healthy",
     r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed_healthy",
-    # r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy",
     r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_processed", # Hip OA dataset
     r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed",
     r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed",
@@ -44,7 +52,7 @@ dataset_split_ratios = [ # Each ratio must sum to 0.85 + training (0.15) = 1
     .7,
     .7,
     .7,
-    # .7,
+    .7,
     hipOA_split_ratio,
     .7,
     .7,
@@ -53,9 +61,38 @@ dataset_split_ratios = [ # Each ratio must sum to 0.85 + training (0.15) = 1
     .7,
     .7
 ]
-train_loader, val_loader, test_loader = makeDataset(dataset_paths, chosen_angles, batch_size=batch_size, multiple_split_ratios=dataset_split_ratios)
+train_loader, val_loader, test_loader = makeDataset(dataset_paths, analysis_angles, batch_size=batch_size, multiple_split_ratios=dataset_split_ratios)
 input_dim = numJoints * time_steps
 print()
+
+healthy_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_processed_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy",
+]
+parkinson_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_processed"
+OpenCap_dataset = [r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy"]
+NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed"
+healthy_dataset_split_ratios = [ # Each ratio must sum to 0.85 + training (0.15) = 1
+    .7,
+    .7,
+    .7,
+    .7
+]
+# train_loader, val_loader, test_loader = makeDataset(dataset_paths, all_angles, batch_size=batch_size, multiple_split_ratios=dataset_split_ratios)
+train_loader_healthy, val_loader_healthy, test_loader_healthy = makeDataset(healthy_datasets, analysis_angles, batch_size=batch_size, multiple_split_ratios=healthy_dataset_split_ratios)
+loader_parkinson = makeDataset_no_split(parkinson_dataset, analysis_angles)
+train_loader_OpenCap, val_loader_OpenCap, test_loader_OpenCap = makeDataset(OpenCap_dataset, analysis_angles, batch_size=batch_size, split_ratio=0.7)
+loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
+print()
+
+# Compute normalization parameters
+mean, std = compute_normalization_from_dataloader(train_loader_healthy)
+mean = mean.to(device)
+# Ensure std is not zero
+std = std.to(device)
+std[std == 0] = 1e-6
 
 
 # %% Set up WandB
@@ -72,22 +109,23 @@ sweep_config = {
 
     'parameters': {
         'hidden_layers': {
-            'values': [[512, 128], [500, 250, 100]]
+            'values': [[512, 128], [512, 256, 128], [512, 256, 128, 64], [256, 128, 64]]
         },
         'z_dims': {'value': 20},
 
-        'dropout': {'values': [0.1, 0.2]},
-        'joint_masks': {'values': [1, 2, 4]},
-        'timepoint_masks': {'values': [0.1, 0.2, 0.4]},
+        'dropout': {'values': [0.1, 0.2, 0.3]},
+        'joint_masks': {'values': [0, 1, 2, 4]},
+        'timepoint_masks': {'values': [0, .1, .2]},
 
-        'alpha': {'values': [16, 32]}, # Weight for reconstruction loss
-        'beta': {'values': [1, 2]}, # Weight for KL divergence
-        'gamma': {'values': [5, 7]}, # Weight for gait speed loss
+        'alpha': {'values': [2, 4, 8, 16]}, # Weight for reconstruction loss
+        'beta': {'values': [1, 2, 4]}, # Weight for KL divergence
+        'gamma': {'values': [1, 2, 4, 8]}, # Weight for gait speed loss
         'use_regression': {'value': True},
 
-        'num_epochs': {'value': 750},
-        'learning_rate': {'values': [5e-4, 1e-4, 5e-5]},
+        'num_epochs': {'value': 300},
+        'learning_rate': {'values': [1e-3, 5e-4, 1e-4, 5e-5, 1e-5]},
         'weight_decay': {'value': 1e-6},
+        'use_reparameterization': {'value': True}
     }
 }
 
@@ -113,32 +151,53 @@ def sweep():
     num_epochs = wandb.config.num_epochs
     learning_rate = wandb.config.learning_rate
     weight_decay = wandb.config.weight_decay
+    use_reparameterization = wandb.config.use_reparameterization
 
     scale_cache = alpha, beta, gamma, loss_type
 
+    savepath = f"temp.py"
+
+    normalization_params = (mean, std)
+
     # Create the model
     model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
-                                           num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression).to(device)
+                                           num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
+                                           use_reparam=use_reparameterization, normalize=normalization_params).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     # Train the model
-    uTraining.train_vae(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache)
+    uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
+
+    model.load_state_dict(torch.load(savepath))
 
     # Analyse Reconstructions
-    uTraining.plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, 16)
+    uTraining.plot_reconstruction(model, train_loader, val_loader, device, analysis_angles, 16)
     print()
-    uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'ankle_angle_ips')
-    uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'ankle_angle_contra')
-    uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'knee_angle_ips')
-    uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'knee_angle_contra')
-    uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, chosen_angles, 'hip_flexion_ips')
-
-    train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, chosen_angles, select_angles)
+    print("All subjects Reconstruction MAE")
+    train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, all_angles, analysis_angles)
+    print()
+    print("Healthy subjects Reconstruction MAE")
+    train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy, val_loader_healthy, device, all_angles, analysis_angles)
+    print()
+    print("Parkinson's subjects Reconstruction MAE")
+    train_MAE_parkinson, val_MAE_parkinson = uTraining.print_joint_reconstruction_mae_list(model, loader_parkinson, loader_parkinson, device, all_angles, analysis_angles)
+    print()
+    print("OpenCap subjects Reconstruction MAE")
+    train_MAE_opencap, val_MAE_opencap = uTraining.print_joint_reconstruction_mae_list(model, train_loader_OpenCap, val_loader_OpenCap, device, all_angles, analysis_angles)
+    print()
+    print("NM subjects Reconstruction MAE")
+    train_MAE_NM, val_MAE_NM = uTraining.print_joint_reconstruction_mae_list(model, loader_NM, loader_NM, device, all_angles, analysis_angles)
+    print()
 
     # Log the results
     wandb.log({
         'train_MAE': train_MAE,
-        'val_MAE': val_MAE
+        'val_MAE': val_MAE,
+        'train_MAE_healthy': train_MAE_healthy,
+        'val_MAE_healthy': val_MAE_healthy,
+        'MAE_parkinson': train_MAE_parkinson,
+        'MAE_NM': train_MAE_NM,
+
     })
 
 # %% Run the sweep

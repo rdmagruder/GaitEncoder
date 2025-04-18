@@ -9,21 +9,25 @@ from scipy.stats import linregress
 import umap.umap_ as umap
 import seaborn as sns
 from scipy.spatial.distance import mahalanobis
+import time
 
 
 # Define training loop function
 def train_vae(vae, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache):
     train_losses, val_losses = [], []
+    start_time = time.perf_counter()
     for epoch in range(num_epochs):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
         vae.train()
         train_loss = 0
         for batch in train_loader:
-            data_train, metadata = batch['features'].float().to(device), batch['metadata']
+
+            data_train, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
             actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
             optimizer.zero_grad()
             x_recon, z, mu, log_var, pred_gait_speed = vae(data_train)
-            x_recon = x_recon.view(-1, time_steps, numJoints)
-            loss, _ = uModels.loss_function(x_recon, data_train, mu, log_var, pred_gait_speed, actual_gs, scale_cache)
+            loss, _ = uModels.loss_function(x_recon, data_train, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
             loss.backward()
             optimizer.step()
             train_loss += loss.item()
@@ -33,16 +37,63 @@ def train_vae(vae, optimizer, train_loader, val_loader, device, numJoints, time_
         val_loss = 0
         with torch.no_grad():
             for batch in val_loader:
-                data_val, metadata_val = batch['features'].float().to(device), batch['metadata']
+                data_val, metadata_val, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
                 actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
                 x_recon, z, mu, log_var, pred_gait_speed = vae(data_val)
-                x_recon = x_recon.view(-1, time_steps, numJoints)
-                loss, _ = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val,
-                                                scale_cache)
+                loss, _ = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
                 val_loss += loss.item()
             val_losses.append(val_loss / len(val_loader))
         if (epoch+1) % 5 == 0:
             print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Val Loss: {val_losses[-1]:.4f}")
+
+    end_time = time.perf_counter()
+    print(f"Training completed in {(end_time - start_time) / 60:.2f} minutes")
+
+    return train_losses, val_losses
+
+# Define function to train a model, saving the best performer
+def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path):
+    best_val_loss = np.inf
+    epoch_saved = 0
+    best_model = None
+    train_losses, val_losses = [], []
+    start_time = time.perf_counter()
+    for epoch in range(num_epochs):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        vae.train()
+        train_loss = 0
+        for batch in train_loader:
+            data_train, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
+            actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
+            optimizer.zero_grad()
+            x_recon, z, mu, log_var, pred_gait_speed = vae(data_train)
+            loss, _ = uModels.loss_function(x_recon, data_train, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item()
+        train_losses.append(train_loss / len(train_loader))
+
+        vae.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for batch in val_loader:
+                data_val, metadata_val, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
+                actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
+                x_recon, z, mu, log_var, pred_gait_speed = vae(data_val)
+                loss, _ = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
+                val_loss += loss.item()
+            val_losses.append(val_loss / len(val_loader))
+        if (epoch+1) % 5 == 0:
+            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Val Loss: {val_losses[-1]:.4f}")
+        if val_losses[-1] < best_val_loss:
+            best_val_loss = val_losses[-1]
+            best_model = vae.state_dict()
+            torch.save(best_model, save_path)
+            epoch_saved = epoch + 1
+
+    end_time = time.perf_counter()
+    print(f"Training completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
 
     return train_losses, val_losses
 
@@ -104,7 +155,7 @@ def plot_timeseries_comparison(x, x_recon, x_val, x_val_recon, joint_names, xnum
 
     return fig
 
-# Define function to plot training and validation losses
+# Define function to plot training and validation reconstructions
 def plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, numJoints_to_plot):
     model.eval()
     all_data = []
@@ -115,7 +166,6 @@ def plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, 
         for batch in train_loader:
             data_train = batch['features'].to(device)
             x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
-            x_recon = x_recon.view(data_train.shape)
             all_data.append(data_train.cpu().numpy())
             all_recon.append(x_recon.cpu().numpy())
 
@@ -125,7 +175,6 @@ def plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, 
         for batch in val_loader:
             data_val = batch['features'].to(device)
             x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
-            x_recon = x_recon.view(data_val.shape)
             all_data_val.append(data_val.cpu().numpy())
             all_recon_val.append(x_recon.cpu().numpy())
 
@@ -366,10 +415,10 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
         train_mu_all = np.concatenate(train_mu_all, axis=0)
 
         # Plot scatterplot with linear fit
-        fig, fit_params, r_squared = scatterplot_with_linear_fit(
-            train_pred_gs_all, train_actual_gs_all, train_labels_all
-        )
-        plt.show()
+        # fig, fit_params, r_squared = scatterplot_with_linear_fit(
+        #     train_pred_gs_all, train_actual_gs_all, train_labels_all
+        # )
+        # plt.show()
 
     with torch.no_grad():
         val_pred_gs_all = []
@@ -383,9 +432,14 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
 
             # Extract class labels
             if subjectTags:
+                # healthy is 0, FSHD is 1 and DM is 2
                 class_labels = np.array(
-                    [0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata_val]]
+                    [0 if tag == '[\'healthy\']' else 1 if tag == '[\'FSHD\']' else 2 for tag in
+                     [m['subjectTags'] for m in metadata_val]]
                 )
+                # class_labels = np.array(
+                #     [0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata_val]]
+                # )
             else:
                 class_labels = np.array(
                     [0 if tag == '[\'pre\']' else 1 for tag in [m['prepost'] for m in metadata_val]]
@@ -407,10 +461,10 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
         val_mu_all = np.concatenate(val_mu_all, axis=0)
 
         # Plot scatterplot with linear fit using train fit_params
-        fig, _, _ = scatterplot_with_linear_fit(
-            val_pred_gs_all, val_actual_gs_all, val_labels_all, fit_params=fit_params
-        )
-        plt.show()
+        # fig, _, _ = scatterplot_with_linear_fit(
+        #     val_pred_gs_all, val_actual_gs_all, val_labels_all, fit_params=fit_params
+        # )
+        # plt.show()
 
     return train_mu_all, train_labels_all, val_mu_all, val_labels_all
 
@@ -421,13 +475,14 @@ def plot_latent_space(mu_values, labels, title='Latent Space Representation', cl
 
     # If class_mapping is not provided, default to a basic mapping
     if class_mapping is None:
-        class_mapping = {'Healthy': 0, 'Impaired': 1}
+        # class_mapping = {'Healthy': 0, 'Impaired': 1}
+        class_mapping = {0: 'Healthy', 1: 'FSHD', 2: 'DM'}
 
-    # Invert class_mapping to get numeric -> label mapping
-    label_mapping = {v: k for k, v in class_mapping.items()}
+    # # Invert class_mapping to get numeric -> label mapping
+    # label_mapping = {v: k for k, v in class_mapping.items()}
 
     # Convert numeric labels to class names
-    label_names = np.array([label_mapping[label] for label in labels])
+    label_names = np.array([class_mapping[label] for label in labels])
 
     # Define color palette
     unique_labels = np.unique(labels)
@@ -442,7 +497,7 @@ def plot_latent_space(mu_values, labels, title='Latent Space Representation', cl
     scatter = plt.scatter(mu_umap[:, 0], mu_umap[:, 1], c=color_idx, s=50, edgecolors='k', alpha=0.4)
 
     # Create legend using class names
-    handles = [plt.Line2D([0], [0], marker='o', color=color_palette[i], label=label_mapping[label], linestyle='')
+    handles = [plt.Line2D([0], [0], marker='o', color=color_palette[i], label=class_mapping[label], linestyle='')
                for i, label in enumerate(unique_labels)]
 
     plt.legend(handles=handles, title='Classes', bbox_to_anchor=(1.05, 1), loc='upper left')
@@ -512,6 +567,8 @@ def plot_latent_space_all_disorders(model, data_loader, device, verbose=True):
         return mu_all, labels_all
 
 
+
+
 # Define function to get peak knee flexion angles and reconstructed peak knee flexion angles
 def get_peak_angle(model, data_loader, device, joint, verbose=False):
     model.eval()
@@ -521,7 +578,6 @@ def get_peak_angle(model, data_loader, device, joint, verbose=False):
         for batch in data_loader:
             data = batch['features'].float().to(device)
             x_recon, z, mu, log_var, pred_gait_speed = model(data)
-            x_recon = x_recon.view(data.shape)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
             peak_angle = np.max(data[:, :, joint], axis=1)
@@ -590,7 +646,6 @@ def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint
         for batch in data_loader:
             data = batch['features'].float().to(device)
             x_recon, z, mu, log_var, pred_gait_speed = model(data)
-            x_recon = x_recon.view(data.shape)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
             mae = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
@@ -599,7 +654,6 @@ def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint
         for batch in val_loader:
             data = batch['features'].float().to(device)
             x_recon, z, mu, log_var, pred_gait_speed = model(data)
-            x_recon = x_recon.view(data.shape)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
             val = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
@@ -608,8 +662,8 @@ def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint
     mae_values = np.array(mae_values)
     val_values = np.array(val_values)
     if verbose:
-        print(f"Training MAE for {joint}: {mae_values.mean():.2f} ± {mae_values.std():.2f}")
-        print(f"Validation MAE for {joint}: {val_values.mean():.2f} ± {val_values.std():.2f}")
+        print(f"Training MAE for {joint}: {mae_values.mean():.3f} ± {mae_values.std():.3f}")
+        print(f"Validation MAE for {joint}: {val_values.mean():.3f} ± {val_values.std():.3f}")
 
     return mae_values, val_values
 
@@ -624,7 +678,7 @@ def print_joint_reconstruction_mae_list(model, data_loader, val_loader, device, 
 
     mae_values = np.array(mae_values)
     val_values = np.array(val_values)
-    print(f"Training MAE for subset of joints: {mae_values.mean():.2f} ± {mae_values.std():.2f}")
-    print(f"Validation MAE for subset of joints: {val_values.mean():.2f} ± {val_values.std():.2f}")
+    print(f"Training MAE for subset of joints: {mae_values.mean():.3f} ± {mae_values.std():.3f}")
+    print(f"Validation MAE for subset of joints: {val_values.mean():.3f} ± {val_values.std():.3f}")
 
     return mae_values.mean(), val_values.mean()

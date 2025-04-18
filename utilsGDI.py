@@ -1,59 +1,57 @@
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 
-def get_top_15_eigenvectors(data_loader):
+def get_top_eigenvectors(data_loader, all_joints, desired_joints, num_vectors=15):
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]  # Get indices of desired joints
+
     all_data = []
     for batch in data_loader:
-        all_data.append(batch)
-    all_data = torch.cat(all_data, dim=0)
+        batch_data = batch["features"]  # Shape: (batch_size, timesteps, nJoints)
+        batch_data = batch_data[:, :, joint_indices]  # Select only the desired joints
+        batch_data = batch_data.reshape(batch_data.shape[0], -1)  # Flatten to (batch_size, timesteps * selected_joints)
+        all_data.append(batch_data)
+
+    G = torch.cat(all_data, dim=0).T  # Shape: (features, N_strides), where features = timesteps * selected_joints
 
     # Perform SVD
-    U, S, V = torch.svd(all_data)
+    U, S, Vh = torch.linalg.svd(G, full_matrices=False)  # Vh is (N_strides, N_strides)
 
-    # Get the top 15 eigenvectors
-    top_15_eigenvectors = V[:, :15]
+    # Get the top 15 eigenvectors (right singular vectors)
+    gait_components = U[:, :num_vectors]  # Shape: (features, 15)
+    singular_values = S[:num_vectors]  # Shape: (15,)
+    return gait_components, singular_values
 
-    return top_15_eigenvectors
+def reconstruct_time_series(components, data_loader, all_joints, desired_joints):
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]
 
-def reconstruct_time_series(eigenvectors, data_loader):
-    all_data = []
+    original_data = []
+    processed_data = []
     for batch in data_loader:
-        all_data.append(batch)
-    all_data = torch.cat(all_data, dim=0)
+        batch_data = batch["features"]
+        batch_data = batch_data[:, :, joint_indices]  # Select desired joints
+        original_data.append(batch_data)
+
+        batch_data = batch_data.reshape(batch_data.shape[0], -1)  # Flatten
+        processed_data.append(batch_data)
+
+    all_data = torch.cat(processed_data, dim=0)
+
 
     # Project data onto the top 15 eigenvectors
-    projected_data = torch.matmul(all_data, eigenvectors)
+    projected_data = torch.matmul(all_data, components)  # (15, N_strides)
 
     # Reconstruct the data
-    reconstructed_data = torch.matmul(projected_data, eigenvectors.t())
+    reconstructed_data = torch.matmul(projected_data, components.T)
 
-    return reconstructed_data
+    # Reshape the data back to the original shape
+    reconstructed_data = reconstructed_data.reshape(reconstructed_data.shape[0], -1, len(desired_joints))
+
+    original_data = torch.cat(original_data, dim=0)
+
+    return original_data, reconstructed_data
 
 def calculate_mae(original_data, reconstructed_data):
-    mae = F.l1_loss(original_data, reconstructed_data, reduction='mean')
+    original_flat = original_data.reshape(original_data.shape[0], -1)
+    reconstructed_flat = reconstructed_data.reshape(reconstructed_data.shape[0], -1)
+    mae = F.l1_loss(original_flat, reconstructed_flat, reduction='mean')
     return mae.item()
-
-# Example usage
-if __name__ == "__main__":
-    # Assuming train_loader, val_loader, and test_loader are defined
-    train_loader = DataLoader(...)  # Define your DataLoader
-    val_loader = DataLoader(...)    # Define your DataLoader
-    test_loader = DataLoader(...)   # Define your DataLoader
-
-    # Get the top 15 eigenvectors from the training data
-    top_15_eigenvectors = get_top_15_eigenvectors(train_loader)
-
-    # Reconstruct the time series for training, validation, and test sets
-    train_reconstructed = reconstruct_time_series(top_15_eigenvectors, train_loader)
-    val_reconstructed = reconstruct_time_series(top_15_eigenvectors, val_loader)
-    test_reconstructed = reconstruct_time_series(top_15_eigenvectors, test_loader)
-
-    # Calculate MAE for training, validation, and test sets
-    train_mae = calculate_mae(torch.cat([batch for batch in train_loader], dim=0), train_reconstructed)
-    val_mae = calculate_mae(torch.cat([batch for batch in val_loader], dim=0), val_reconstructed)
-    test_mae = calculate_mae(torch.cat([batch for batch in test_loader], dim=0), test_reconstructed)
-
-    print(f"Training MAE: {train_mae}")
-    print(f"Validation MAE: {val_mae}")
-    print(f"Test MAE: {test_mae}")
