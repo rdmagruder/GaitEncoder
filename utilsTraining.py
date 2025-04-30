@@ -57,6 +57,7 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
     epoch_saved = 0
     best_model = None
     train_losses, val_losses = [], []
+    recon_losses, kl_losses, gs_losses = [], [], []
     start_time = time.perf_counter()
     for epoch in range(num_epochs):
         torch.cuda.empty_cache()
@@ -76,14 +77,24 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
 
         vae.eval()
         val_loss = 0
+        recon_loss = 0
+        kl_loss = 0
+        gs_loss = 0
+
         with torch.no_grad():
             for batch in val_loader:
                 data_val, metadata_val, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
                 actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
                 x_recon, z, mu, log_var, pred_gait_speed = vae(data_val)
-                loss, _ = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
+                loss, loss_cache_val = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
                 val_loss += loss.item()
+                recon_loss += loss_cache_val[0].item()
+                kl_loss += loss_cache_val[1].item()
+                gs_loss += loss_cache_val[2].item()
             val_losses.append(val_loss / len(val_loader))
+            recon_losses.append(recon_loss / len(val_loader))
+            kl_losses.append(kl_loss / len(val_loader))
+            gs_losses.append(gs_loss / len(val_loader))
         if (epoch+1) % 5 == 0:
             print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Val Loss: {val_losses[-1]:.4f}")
         if val_losses[-1] < best_val_loss:
@@ -92,10 +103,17 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
             torch.save(best_model, save_path)
             epoch_saved = epoch + 1
 
+    # save recon, kl and gs losses in loss_cache
+    loss_dict = {
+        'recon_loss': recon_losses,
+        'kl_loss': kl_losses,
+        'gs_loss': gs_losses
+    }
+
     end_time = time.perf_counter()
     print(f"Training completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
 
-    return train_losses, val_losses
+    return train_losses, val_losses, loss_dict
 
 
 def plot_timeseries_comparison(x, x_recon, x_val, x_val_recon, joint_names, xnum=None, title='Joint Angle Comparison', verbose=False):
@@ -433,13 +451,13 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
             # Extract class labels
             if subjectTags:
                 # healthy is 0, FSHD is 1 and DM is 2
-                class_labels = np.array(
-                    [0 if tag == '[\'healthy\']' else 1 if tag == '[\'FSHD\']' else 2 for tag in
-                     [m['subjectTags'] for m in metadata_val]]
-                )
                 # class_labels = np.array(
-                #     [0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata_val]]
+                #     [0 if tag == '[\'healthy\']' else 1 if tag == '[\'FSHD\']' else 2 for tag in
+                #      [m['subjectTags'] for m in metadata_val]]
                 # )
+                class_labels = np.array(
+                    [0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata_val]]
+                )
             else:
                 class_labels = np.array(
                     [0 if tag == '[\'pre\']' else 1 for tag in [m['prepost'] for m in metadata_val]]
@@ -475,14 +493,18 @@ def plot_latent_space(mu_values, labels, title='Latent Space Representation', cl
 
     # If class_mapping is not provided, default to a basic mapping
     if class_mapping is None:
-        # class_mapping = {'Healthy': 0, 'Impaired': 1}
-        class_mapping = {0: 'Healthy', 1: 'FSHD', 2: 'DM'}
+        class_mapping = {'Healthy': 0, 'Impaired': 1}
+        # class_mapping = {0: 'Healthy', 1: 'FSHD', 2: 'DM'}
+
+    inv_class_mapping = {v: k for k, v in class_mapping.items()}
+
+
 
     # # Invert class_mapping to get numeric -> label mapping
     # label_mapping = {v: k for k, v in class_mapping.items()}
 
     # Convert numeric labels to class names
-    label_names = np.array([class_mapping[label] for label in labels])
+    # label_names = np.array([class_mapping[label] for label in labels])
 
     # Define color palette
     unique_labels = np.unique(labels)
@@ -497,7 +519,7 @@ def plot_latent_space(mu_values, labels, title='Latent Space Representation', cl
     scatter = plt.scatter(mu_umap[:, 0], mu_umap[:, 1], c=color_idx, s=50, edgecolors='k', alpha=0.4)
 
     # Create legend using class names
-    handles = [plt.Line2D([0], [0], marker='o', color=color_palette[i], label=class_mapping[label], linestyle='')
+    handles = [plt.Line2D([0], [0], marker='o', color=color_palette[i], label = inv_class_mapping[label], linestyle='')
                for i, label in enumerate(unique_labels)]
 
     plt.legend(handles=handles, title='Classes', bbox_to_anchor=(1.05, 1), loc='upper left')
@@ -624,6 +646,28 @@ def healthy_mu_values(vae, data_loader, device):
                 healthy_mu_values.append(mu[i].cpu().numpy())
 
     return np.array(healthy_mu_values)
+
+# Get average svd values for a healthy control group
+def healthy_svd_values(components, data_loader, all_joints, desired_joints):
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]
+
+    healthy_mu_values = []
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features[:, :, joint_indices]  # Select desired joints
+
+        # Flatten: (B, T, J) -> (B, T*J)
+        flat_features = features.reshape(features.shape[0], -1)
+
+        # Project onto components: (B, T*J) x (T*J, 15) -> (B, 15)
+        projected = torch.matmul(flat_features, components)
+        projected = projected.cpu().numpy()
+        for i in range(len(metadata)):
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
+                healthy_mu_values.append(projected[i])
+    return np.array(healthy_mu_values)
+
+
 
 # Define function to determine average number of standard deviations from the mean healthy mu value
 def get_mahalanobis_distance(patient_mu_value, healthy_mu_values):

@@ -106,27 +106,27 @@ def load_dataset(dataset_path, joint_names):
     return patient_data
 
 
-def split_dataset(patient_data, split_ratio=.7):
-    if round(split_ratio, 2) > 0.7:
-        raise ValueError(f"Split ratio must be <= 0.70 for a 0.15 val and 0.15 test split. Received {split_ratio}")
+def split_dataset(patient_data, split_ratio=0.70):
+    if not (0 < split_ratio <= 0.70):
+        raise ValueError(f"Split ratio must be in the range (0, 0.70]. Received {split_ratio}")
 
-
-    # Get patient IDs
     patient_ids = list(patient_data.keys())
 
-    train_val_ids, test_ids = train_test_split(patient_ids, test_size=0.15, random_state=42)
-    val_size = 0.15 / 0.85
-    full_train_ids, val_ids = train_test_split(train_val_ids, test_size=val_size, random_state=42)
+    if len(patient_ids) == 2:
+        train_ids, val_ids = train_test_split(patient_ids, test_size=0.5, random_state=42)
+    else:
+        val_size = 0.30
+        train_size = split_ratio
+        temp_train_ids, val_ids = train_test_split(patient_ids, test_size=val_size, random_state=42)
 
-    max_train_size = len(full_train_ids)
-    selected_train_size = int(len(patient_ids) * split_ratio)
-    train_ids = full_train_ids[:selected_train_size]
+        # Adjust train size if split_ratio is less than the default (0.70)
+        selected_train_size = int(len(patient_ids) * train_size)
+        train_ids = temp_train_ids[:selected_train_size]
 
-    # Collect data for splits
-    def collect_data(patient_ids):
+    def collect_data(ids):
         features, metadata, masks = [], [], []
-        for patient_id in patient_ids:
-            data = patient_data[patient_id]
+        for pid in ids:
+            data = patient_data[pid]
             features.append(data["features"])
             metadata.append(data["metadata"])
             masks.append(data["mask"])
@@ -134,9 +134,8 @@ def split_dataset(patient_data, split_ratio=.7):
 
     train_data = collect_data(train_ids)
     val_data = collect_data(val_ids)
-    test_data = collect_data(test_ids)
 
-    return train_data, val_data, test_data
+    return train_data, val_data
 
 def custom_collate_fn(batch):
     features = torch.stack([b['features'] for b in batch])
@@ -144,15 +143,14 @@ def custom_collate_fn(batch):
     mask = torch.stack([b['mask'] for b in batch])
     return {'features': features, 'metadata': metadata, 'mask': mask}
 
-def create_dataloaders(train_data, val_data, test_data, batch_size=64):
+def create_dataloaders(train_data, val_data, batch_size=64):
     """
     Create DataLoaders for train, validation, and test splits.
     """
     train_loader = DataLoader(CustomDataset(*train_data), batch_size=batch_size, shuffle=True, collate_fn=custom_collate_fn, pin_memory=True)
     val_loader = DataLoader(CustomDataset(*val_data), batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn, pin_memory=True)
-    test_loader = DataLoader(CustomDataset(*test_data), batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn, pin_memory=True)
 
-    return train_loader, val_loader, test_loader
+    return train_loader, val_loader
 
 
 
@@ -200,7 +198,7 @@ def plot_all_joint_angles_with_outliers(data, joint_names, participant_id, pca_o
 
     return fig
 
-def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multiple_split_ratios=None):
+def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.70, multiple_split_ratios=None):
     all_train_features = []
     all_train_metadata = []
     all_train_masks = []
@@ -208,10 +206,6 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
     all_val_features = []
     all_val_metadata = []
     all_val_masks = []
-
-    all_test_features = []
-    all_test_metadata = []
-    all_test_masks = []
 
     if multiple_split_ratios is not None:
         assert len(multiple_split_ratios) == len(dataset_paths), "Length of split ratios must match the number of datasets."
@@ -225,12 +219,11 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
 
         # Split the dataset into train, validation, and test sets
         print("Splitting dataset into train, validation, and test sets...")
-        train_data, val_data, test_data = split_dataset(patient_data, current_split_ratio)
+        train_data, val_data = split_dataset(patient_data, current_split_ratio)
 
         # Separate features and metadata
         train_features, train_metadata, train_masks = train_data
         val_features, val_metadata, val_masks = val_data
-        test_features, test_metadata, test_masks = test_data
 
         all_train_features.extend(train_features)
         all_train_metadata.append(train_metadata)  # Keep DataFrame intact
@@ -240,23 +233,17 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
         all_val_metadata.append(val_metadata)
         all_val_masks.extend(val_masks)
 
-        all_test_features.extend(test_features)
-        all_test_metadata.append(test_metadata)
-        all_test_masks.extend(test_masks)
-
     # Concatenate metadata at the end
     final_train_metadata = pd.concat(all_train_metadata, ignore_index=True)
     final_val_metadata = pd.concat(all_val_metadata, ignore_index=True)
-    final_test_metadata = pd.concat(all_test_metadata, ignore_index=True)
 
     # Combine features and metadata for loaders
     final_train_data = (all_train_features, final_train_metadata, all_train_masks)
     final_val_data = (all_val_features, final_val_metadata, all_val_masks)
-    final_test_data = (all_test_features, final_test_metadata, all_test_masks)
 
     # Create dataloaders
     print("Creating DataLoaders...")
-    train_loader, val_loader, test_loader = create_dataloaders(final_train_data, final_val_data, final_test_data, batch_size)
+    train_loader, val_loader = create_dataloaders(final_train_data, final_val_data, batch_size)
 
     print("Data loading complete!")
 
@@ -264,20 +251,17 @@ def makeDataset(dataset_paths, joint_names, batch_size=64, split_ratio=.7, multi
     print()
     print(f"Train samples: {len(train_loader.dataset)}")
     print(f"Validation samples: {len(val_loader.dataset)}")
-    print(f"Test samples: {len(test_loader.dataset)}")
-    print(f"Total samples: {len(train_loader.dataset) + len(val_loader.dataset) + len(test_loader.dataset)}")
+    print(f"Total samples: {len(train_loader.dataset) + len(val_loader.dataset)}")
     print()
 
     # Number of unique patients in each split
     unique_patients_train = len(train_loader.dataset.metadata['patientId'].unique())
     unique_patients_val = len(val_loader.dataset.metadata['patientId'].unique())
-    unique_patients_test = len(test_loader.dataset.metadata['patientId'].unique())
 
     print(f"Unique patients in train set: {unique_patients_train}")
     print(f"Unique patients in validation set: {unique_patients_val}")
-    print(f"Unique patients in test set: {unique_patients_test}")
-    print(f"Total unique patients: {unique_patients_train + unique_patients_val + unique_patients_test}")
-    return train_loader, val_loader, test_loader
+    print(f"Total unique patients: {unique_patients_train + unique_patients_val}")
+    return train_loader, val_loader
 
 
 
@@ -286,6 +270,8 @@ def makeDataset_no_split(dataset_path, joint_names, batch_size=64):
     Load a specific dataset without splitting into train/val/test for post-analysis.
     Returns a DataLoader with all subjects included.
     """
+    print(f"Loading dataset from {dataset_path}...")
+
     # Load all patient data
     patient_data = load_dataset(dataset_path, joint_names)
 
@@ -310,7 +296,7 @@ def makeDataset_no_split(dataset_path, joint_names, batch_size=64):
 
     return full_loader
 
-def compute_normalization_from_dataloader(dataloader):
+def compute_normalization_from_dataloader_OLD(dataloader): # this does not take into account the locked features
     all_data = []
     for batch in dataloader:
         all_data.append(batch['features'])
@@ -320,6 +306,38 @@ def compute_normalization_from_dataloader(dataloader):
     std = all_data.std(dim=0)
 
     return mean, std
+
+def compute_normalization_from_dataloader(dataloader):
+    sum_data = None
+    sum_sq_data = None
+    count = None
+
+    for batch in dataloader:
+        features = batch['features']  # shape: (batch_size, time_steps, num_features)
+        mask = batch['mask']          # shape: (batch_size, num_features)
+        mask = mask.unsqueeze(1).expand(-1, features.shape[1], -1)  # shape: (batch_size, time_steps, num_features)
+      # shape: (batch_size, 1, num_features) → broadcast across time
+
+        masked_features = features * mask  # zero out locked joints
+
+        if sum_data is None:
+            sum_data = masked_features.sum(dim=(0, 1))       # sum over batch and time
+            sum_sq_data = (masked_features ** 2).sum(dim=(0, 1))
+            count = mask.sum(dim=(0, 1))                     # total unmasked values per feature
+        else:
+            sum_data += masked_features.sum(dim=(0, 1))
+            sum_sq_data += (masked_features ** 2).sum(dim=(0, 1))
+            count += mask.sum(dim=(0, 1))
+
+    count = count.clamp(min=1)  # avoid divide-by-zero
+
+    mean = sum_data / count
+    mean_sq = sum_sq_data / count
+    std = (mean_sq - mean ** 2).clamp(min=1e-8).sqrt()
+
+    return mean, std
+
+
 
 def unnormalize_data(data, mean, std):
     return data * std + mean
@@ -334,6 +352,7 @@ def save_normalization_params(mean, std, filepath):
         'mean': mean,
         'std': std
     }, filepath)
+
 def load_normalization_params(filepath):
     params = torch.load(filepath)
     return params['mean'], params['std']

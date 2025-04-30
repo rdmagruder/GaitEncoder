@@ -13,10 +13,12 @@ import utilsTraining as uTraining
 from sklearn.linear_model import Lasso
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import KFold
-
+import statsmodels.api as sm
+from sklearn.linear_model import LinearRegression
 
 # Get mu values (latent space representations) and pre/post labels
 def get_mu_values(vae, data_loader, device):
+    vae.eval()
     mu_dict = defaultdict(list)
     prepost_dict = defaultdict(list)
 
@@ -145,7 +147,7 @@ def add_metadata(patient_dict, file_path):
 
     # Convert IDs to strings for consistency
     metadata_PD['ID'] = metadata_PD['ID'].astype(str)
-    excluded_ids = {'SUB04', 'SUB23', 'SUB25', 'SUB26'}  # Set for quick lookup
+    excluded_ids = {'SUB04', 'SUB23', 'SUB25', 'SUB26'}
 
     # Patients to remove from analysis
     patients_to_remove = [pid for pid in patient_dict.keys() if str(pid) in excluded_ids]
@@ -226,7 +228,7 @@ def add_metadata_separate_updrs(patient_dict, file_path):
 def plot_distance_vs_UPDRS(patient_dict, title="Change in Distance to Healthy vs. Change in UPDRS Scores"):
     # Calculate the changes in UPDRS scores (ON - OFF)
     data = {
-        "Delta Distance to Healthy": [patient_dict[patient_id][0] for patient_id in patient_dict.keys()],
+        "Delta Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()],
         "Change in UPDRS-II - walking": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()],
         "Change in UPDRS-III - walking": [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
         "Change in UPDRS-II": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()],
@@ -270,7 +272,7 @@ def plot_off_distance_vs_updrs(patient_dict, title="Off-Distance to Healthy vs. 
     Plots the OFF-medication UPDRS scores against the patient's OFF-medication distance from the healthy group.
     """
     data = {
-        "OFF Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()],
+        "OFF Distance to Healthy": [patient_dict[patient_id][0][0][0] for patient_id in patient_dict.keys()],
         "UPDRS-II - walking (OFF)": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()],
         "UPDRS-III - walking (OFF)": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()],
         "UPDRS-II (OFF)": [patient_dict[patient_id][5] for patient_id in patient_dict.keys()],
@@ -309,7 +311,7 @@ def plot_on_distance_vs_updrs(patient_dict, title="On-Distance to Healthy vs. On
     Plots the ON-medication UPDRS scores against the patient's ON-medication distance from the healthy group.
     """
     data = {
-        "ON Distance to Healthy": [patient_dict[patient_id][0][1] for patient_id in patient_dict.keys()],
+        "ON Distance to Healthy": [patient_dict[patient_id][0][0][1] for patient_id in patient_dict.keys()],
         "UPDRS-II - walking (ON)": [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
         "UPDRS-III - walking (ON)": [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
         "UPDRS-II (ON)": [patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
@@ -553,7 +555,7 @@ def plot_all_gait_speed_vs_updrs(patient_dict, gait_speed_dict):
 
 def plot_both_on_off_distance_vs_updrs(patient_dict, title="On- and Off-Distance to Healthy vs. UPDRS"):
     data = {
-        "Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][0][1] for patient_id in patient_dict.keys()],
+        "Distance to Healthy": [patient_dict[patient_id][0][0][0] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][0][0][1] for patient_id in patient_dict.keys()],
         # include on and off medication UPDRS scores
         "UPDRS-II - walking": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
         "UPDRS-III - walking": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
@@ -627,3 +629,167 @@ def lasso_leave4out_cv(data_dict, alpha=0.1):
         correlations.append(corr)
 
     return np.mean(correlations)
+
+
+# def leave_one_out_linear_regression(mu_dict, data_dict):
+#     patient_ids = np.array(list(data_dict.keys()))
+#     mu = np.array([mu_dict[pid][0] for pid in patient_ids] + [mu_dict[pid][1] for pid in patient_ids])
+#     updrs = np.array([data_dict[pid][3] for pid in patient_ids] + [data_dict[pid][4] for pid in patient_ids]) # UPDRS-III walking
+#
+#
+#     n_samples = mu.shape[0]
+#     y_true = []
+#     y_pred = []
+#
+#     for i in range(n_samples):
+#         # Split data
+#         X_train = np.delete(mu, i, axis=0)
+#         y_train = np.delete(updrs, i, axis=0)
+#         X_test = mu[i].reshape(1, -1)
+#         y_test = updrs[i]
+#
+#         # Fit linear regression
+#         model = LinearRegression()
+#         model.fit(X_train, y_train)
+#
+#         # Predict left-out sample
+#         y_hat = model.predict(X_test)[0]
+#
+#         y_true.append(y_test)
+#         y_pred.append(y_hat)
+#
+#     y_true = np.array(y_true)
+#     y_pred = np.array(y_pred)
+#
+#     return y_true, y_pred
+
+def leave_one_out_linear_regression_and_plot(mu_dict, data_dict, title="LOSO Linear Regression Mu → UPDRS"):
+    patient_ids = np.array(list(data_dict.keys()))
+
+    # Stack ON and OFF mus
+    mu = np.array(
+        [mu_dict[pid][0] for pid in patient_ids] + [mu_dict[pid][1] for pid in patient_ids])  # (N_samples, 20)
+
+    # Prepare UPDRS categories and associated indices in your data_dict
+    updrs_categories = {
+        "UPDRS-II": [5, 6],
+        "UPDRS-III": [7, 8],
+        "UPDRS-II - walking": [1, 2],
+        "UPDRS-III - walking": [3, 4]
+    }
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for idx, (category_name, updrs_indices) in enumerate(updrs_categories.items()):
+        # Stack ON and OFF UPDRS scores for this category
+        updrs = np.array([data_dict[pid][updrs_indices[0]] for pid in patient_ids] +
+                         [data_dict[pid][updrs_indices[1]] for pid in patient_ids])
+
+        n_samples = mu.shape[0]
+        y_true = []
+        y_pred = []
+
+        # Leave-one-out cross-validation
+        for i in range(n_samples):
+            X_train = np.delete(mu, i, axis=0)
+            y_train = np.delete(updrs, i, axis=0)
+            X_test = mu[i].reshape(1, -1)
+            y_test = updrs[i]
+
+            model = LinearRegression()
+            model.fit(X_train, y_train)
+
+            y_hat = model.predict(X_test)[0]
+
+            y_true.append(y_test)
+            y_pred.append(y_hat)
+
+        y_true = np.array(y_true)
+        y_pred = np.array(y_pred)
+
+        # Now plot like your preferred style
+        sns.regplot(x=y_true, y=y_pred, ax=axes[idx], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[idx].set_xlabel(f"True {category_name}")
+        axes[idx].set_ylabel(f"Predicted {category_name}")
+        axes[idx].set_title(f"LOSO Regression: {category_name}")
+
+        # Calculate r and p
+        r, p_value = pearsonr(y_true, y_pred)
+        axes[idx].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                           fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16)
+    plt.tight_layout()
+    plt.show()
+
+def leave_one_out_predict_change(mu_dict, data_dict, title="Predicting Change in UPDRS"):
+    patient_ids = np.array(list(data_dict.keys()))
+
+    # Exclude patients without both pre/post
+    excluded_ids = {'SUB04', 'SUB23', 'SUB25', 'SUB26'}
+    patient_ids = np.array([pid for pid in patient_ids if pid not in excluded_ids])
+
+    # Prepare mu and UPDRS separately for PRE and POST
+    mu_pre = np.array([mu_dict[pid][0] for pid in patient_ids])  # (N_patients, 20)
+    mu_post = np.array([mu_dict[pid][1] for pid in patient_ids]) # (N_patients, 20)
+
+    updrs_categories = {
+        "UPDRS-II": [5, 6],
+        "UPDRS-III": [7, 8],
+        "UPDRS-II - walking": [1, 2],
+        "UPDRS-III - walking": [3, 4]
+    }
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for idx, (category_name, updrs_indices) in enumerate(updrs_categories.items()):
+        # True UPDRS scores
+        updrs_pre = np.array([data_dict[pid][updrs_indices[0]] for pid in patient_ids])
+        updrs_post = np.array([data_dict[pid][updrs_indices[1]] for pid in patient_ids])
+
+        n_samples = mu_pre.shape[0]
+        true_change = []  # True pre - post
+        predicted_change = []  # Predicted pre - post
+
+        for i in range(n_samples):
+            # Leave out patient i
+            train_idx = np.arange(n_samples) != i
+
+            # Train only on other patients
+            X_train = np.vstack([mu_pre[train_idx], mu_post[train_idx]])
+            y_train = np.hstack([updrs_pre[train_idx], updrs_post[train_idx]])
+
+            model = LinearRegression()
+            model.fit(X_train, y_train)
+
+            # Predict pre and post for left-out patient
+            pre_pred = model.predict(mu_pre[i].reshape(1, -1))[0]
+            post_pred = model.predict(mu_post[i].reshape(1, -1))[0]
+
+            # Compute changes (positive = improvement)
+            delta_true = updrs_pre[i] - updrs_post[i]
+            delta_pred = pre_pred - post_pred
+
+            true_change.append(delta_true)
+            predicted_change.append(delta_pred)
+
+        true_change = np.array(true_change)
+        predicted_change = np.array(predicted_change)
+
+        # Plot like your preferred style
+        sns.regplot(x=true_change, y=predicted_change, ax=axes[idx], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[idx].set_xlabel(f"True Δ {category_name} (Functional Improvement)")
+        axes[idx].set_ylabel(f"Predicted Δ {category_name}")
+        axes[idx].set_title(f"Predicting Change: {category_name}")
+
+        r, p_value = pearsonr(true_change, predicted_change)
+        axes[idx].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                           fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16)
+    plt.tight_layout()
+    plt.show()

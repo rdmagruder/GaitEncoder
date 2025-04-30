@@ -10,6 +10,12 @@ import utilsParkinsonsDisease as uPD
 from ASB_plotting import plot_combined_figure, plot_combined_figure_whole_body, plot_combined_figure_raw_UPDRS, plot_separate_figures_raw_UPDRS
 import utilsNeuroMuscular as uNM
 from utils import save_random_stride
+import utilsGDI as uGDI
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.svm import SVC
+from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
 
 
 # Set device
@@ -26,97 +32,71 @@ all_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_t
                  'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
                  'subtalar_angle_ips', 'mtp_angle_ips', 'hip_flexion_contra', 'hip_adduction_contra',
                  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
-                 'mtp_angle_contra', 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_r',
-                 'arm_add_r', 'arm_rot_r', 'elbow_flex_r', 'pro_sup_r', 'arm_flex_l', 'arm_add_l', 'arm_rot_l',
-                 'elbow_flex_l', 'pro_sup_l', 'xAnkle_ips', 'yAnkle_ips', 'zAnkle_ips', 'xAnkle_contra', 'yAnkle_contra',
+                 'mtp_angle_contra', 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
+                 'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
+                 'elbow_flex_contra', 'pro_sup_contra', 'xAnkle_ips', 'yAnkle_ips', 'zAnkle_ips', 'xAnkle_contra', 'yAnkle_contra',
                  'zAnkle_contra']
 whole_body_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
-                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra',
-                 'ankle_angle_contra', 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_r',
-                 'arm_add_r', 'arm_rot_r', 'elbow_flex_r', 'pro_sup_r', 'arm_flex_l', 'arm_add_l', 'arm_rot_l',
-                 'elbow_flex_l', 'pro_sup_l']
+                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', #'subtalar_angle_ips',
+                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', #'subtalar_angle_contra',
+                 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
+                 'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
+                 'elbow_flex_contra', 'pro_sup_contra'] # does not have subtalar and MTP
+whole_body_angles_with_feet = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips', 'mtp_angle_ips',
+                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra', 'mtp_angle_contra',
+                 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
+                 'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
+                 'elbow_flex_contra', 'pro_sup_contra']
 lower_body_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                     'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
-                    'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra']
+                    'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra'] # does not have subtalar and MTP
 
-analysis_angles = whole_body_angles
+analysis_angles = whole_body_angles_with_feet
 
 numJoints = len(all_angles)
-# Load all datasets using utilsUniversalDatasets
+
 print("Loading datasets...")
-dataset_paths = [
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_processed", # Hip OA dataset
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed",
-    # r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed",
-    # r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_processed", # Parkinson's dataset
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_processed",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\OA_GaitRetraining_processed"
+# Datasets with training splits
+training_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_HOA",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_stroke",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_CP",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_elderly",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\GaitRetraining_KOA"
 ]
-hipOA_split_ratio = 0.70
-dataset_split_ratios = [ # Each ratio must sum to 0.85 + training (0.15) = 1
-    .7,
-    .7,
-    .7,
-    .7,
-    hipOA_split_ratio,
-    .7,
-    .7,
-    # .7,
-    # .7,
-    .7,
-    .7
+healthy_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy"
 ]
-train_loader, val_loader, test_loader = makeDataset(dataset_paths, analysis_angles, batch_size=batch_size, multiple_split_ratios=dataset_split_ratios)
+HOA_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_HOA"
+]
+OpenCap_healthy_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy"
+]
+# Datasets without training splits
+NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
+PD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD"
+
+# Load datasets
+train_loader, val_loader = makeDataset(training_datasets, analysis_angles, batch_size=batch_size)
+train_loader_healthy, val_loader_healthy = makeDataset(healthy_datasets, analysis_angles, batch_size=batch_size)
+train_loader_HOA, val_loader_HOA = makeDataset(HOA_datasets, analysis_angles, batch_size=batch_size)
+train_loader_OpenCap, val_loader_OpenCap = makeDataset(OpenCap_healthy_datasets, analysis_angles, batch_size=batch_size)
+
+# Load datasets without splits
+loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
+loader_parkinson = makeDataset_no_split(PD_dataset, analysis_angles)
+
 input_dim = numJoints * time_steps
 print()
-
-healthy_datasets = [
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy",
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_processed"
-]
-parkinson_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_processed"
-OpenCap_dataset = [r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy"]
-NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed"
-stroke_dataset = [r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_processed"]
-CP_dataset = [r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_processed"]
-allOpenCap_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\ALL_OPENCAP"
-
-healthy_dataset_split_ratios = [ # Each ratio must sum to 0.85 + training (0.15) = 1
-    .7,
-    .7,
-    .7,
-    .7,
-    .7
-]
-
-# train_loader, val_loader, test_loader = makeDataset(dataset_paths, all_angles, batch_size=batch_size, multiple_split_ratios=dataset_split_ratios)
-train_loader_healthy, val_loader_healthy, test_loader_healthy = makeDataset(healthy_datasets, analysis_angles, batch_size=batch_size, multiple_split_ratios=healthy_dataset_split_ratios)
-loader_parkinson = makeDataset_no_split(parkinson_dataset, analysis_angles)
-train_loader_OpenCap, val_loader_OpenCap, test_loader_OpenCap = makeDataset(OpenCap_dataset, analysis_angles, batch_size=batch_size, split_ratio=0.7)
-train_loader_stroke, val_loader_stroke, test_loader_stroke = makeDataset(stroke_dataset, analysis_angles, batch_size=batch_size, split_ratio=0.7)
-train_loader_CP, val_loader_CP, test_loader_CP = makeDataset(CP_dataset, analysis_angles, batch_size=batch_size, split_ratio=0.7)
-loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
-allOpenCap_loader = makeDataset_no_split(allOpenCap_dataset, analysis_angles)
-HOA_dataset_path = [r"C:/Users/MoBL2/DATA/AddBiomechanics/Bertaux_processed"]
-train_loader_HOA, val_loader_HOA, test_loader_HOA = makeDataset(HOA_dataset_path, analysis_angles, batch_size=64, split_ratio=hipOA_split_ratio)
-loader_FSHD = makeDataset_no_split(r"C:\Users\MoBL2\DATA\CleanedStrides\FSHD", analysis_angles)
-loader_DM = makeDataset_no_split(r"C:\Users\MoBL2\DATA\CleanedStrides\DM", analysis_angles)
-print()
-# %% ScottOA
-KOA_dataset_path = [r"C:\Users\MoBL2\DATA\CleanedStrides\OA_GaitRetraining_processed"]
-train_loader_KOA, val_loader_KOA, test_loader_KOA = makeDataset(KOA_dataset_path, analysis_angles, batch_size=64, split_ratio=0.7)
-# %%
-HOA87_dataset_path = r"C:\Users\MoBL2\DATA\CleanedStrides\HOA87"
-loader_HOA87 = makeDataset_no_split(HOA87_dataset_path, analysis_angles)
 
 # %% Calcualte the normalization params using the healthy dataset
 mean, std = compute_normalization_from_dataloader(train_loader_healthy)
@@ -126,7 +106,7 @@ std = std.to(device)
 std[std == 0] = 1e-6
 
 # %% Define the model
-hidden_layers = [512, 128] # hidden layers for encoder and decoder
+hidden_layers = [512, 256, 128] # hidden layers for encoder and decoder
 z_dims = 20 # setting to 20 for RM ASB analysis
 dropout = 0.1
 joint_masks = 0
@@ -140,34 +120,40 @@ c_gs = 1
 use_regression = True
 use_reparameterization = True
 
-num_epochs = 500
-learning_rate = 1e-4
+num_epochs = 1000
+learning_rate = 1e-5
 weight_decay = 1e-6
 zTrans_epochs = 64
 
+surgical_hidden_layers = [64]
+
 # Transformer parameters
 Transformer_dims = 40
-num_heads = 2
-Transformer_layers = 4
+num_heads = 4
+Transformer_layers = 1
 
-savepath = "best_model_WB_Normalized.pth"
+savepath = "Trans_512128_4head_mu20_WB_ver3.pth"
+# savepath = "VAE_512256128_20_WB_ver2.pth"
+# savepath = "test.pth"
 
 normalization_params = (mean, std)
 
-model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
-                                       num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
-                                       normalize=normalization_params).to(device)
-# model = uModels.Transformer_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, Transformer_dims, num_heads, Transformer_layers, dropout=dropout,
-#                                                     num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
-#                                                     normalize=normalization_params).to(device)
+# model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
+#                                        num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
+#                                        normalize=normalization_params).to(device)
+model = uModels.Transformer_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, Transformer_dims, num_heads, Transformer_layers, dropout=dropout,
+                                                    num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
+                                                    normalize=normalization_params).to(device)
 optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
 
 # %% Train the model
 # train_losses, val_losses = uTraining.train_vae(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache)
-train_losses, val_losses = uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
+train_losses, val_losses, loss_dict = uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
 # Plot the losses
 uModels.plot_losses(train_losses, val_losses)
+# Plot the loss dict
+uModels.plot_loss_dict(loss_dict)
 
 
 
@@ -177,9 +163,7 @@ model.load_state_dict(torch.load(savepath, weights_only=True))
 
 
 # %% Plot the reconstruction of the model
-# uTraining.plot_reconstruction(model, train_loader, val_loader, device, all_angles, len(all_angles))
-uTraining.plot_reconstruction(model, train_loader_healthy, val_loader_healthy, device, analysis_angles, 16)
-# uTraining.plot_reconstruction(model, loader_parkinson, loader_parkinson, device, analysis_angles, 16)
+
 print()
 # uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, all_angles, 'ankle_angle_ips')
 # uTraining.print_joint_reconstruction_mae(model, train_loader, val_loader, device, all_angles, 'ankle_angle_contra')
@@ -190,13 +174,8 @@ print()
 #
 # print()
 # %% Plot the reconstruction of the model for all angles
-uTraining.plot_reconstruction(model, train_loader_stroke, val_loader_stroke, device, all_angles, len(all_angles))
 uTraining.plot_reconstruction(model, train_loader_HOA, val_loader_HOA, device, all_angles, len(all_angles))
-uTraining.plot_reconstruction(model, train_loader_CP, val_loader_CP, device, all_angles, len(all_angles))
 uTraining.plot_reconstruction(model, loader_NM, loader_NM, device, all_angles, len(all_angles))
-uTraining.plot_reconstruction(model, train_loader_OpenCap, val_loader_OpenCap, device, all_angles, len(all_angles))
-uTraining.plot_reconstruction(model, train_loader_KOA, val_loader_KOA, device, all_angles, len(all_angles))
-
 # %% Print reconstructions
 print("All subjects Reconstruction MAE")
 train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, all_angles, analysis_angles)
@@ -221,11 +200,9 @@ randomStridePath_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride_recon.m
 
 filter_stride = False
 
-# save_random_stride(model, train_loader, all_angles[:-6], randomStridePath, randomStridePath_recon, device, from_all_batches=False)
-mu = save_random_stride(model, train_loader_stroke, all_angles[:-6], randomStridePath, randomStridePath_recon, device, from_all_batches=True, filter=filter_stride)
+mu = save_random_stride(model, loader_NM, all_angles[:-6], randomStridePath, randomStridePath_recon, device, from_all_batches=True, filter=filter_stride)
 # barplot of mu
-import matplotlib.pyplot as plt
-import seaborn as sns
+
 plt.figure(figsize=(10, 6))
 mu = mu.cpu().numpy().flatten()
 sns.barplot(x=np.arange(len(mu)), y=mu, color="green")
@@ -243,18 +220,18 @@ plt.show()
 # uTraining.get_peak_angle(model, train_loader, device, all_angles.index('knee_angle_contra'), True)
 # uTraining.get_peak_angle(model, val_loader, device, all_angles.index('knee_angle_contra'), True)
 #
-# %% Scatterplot of distance vs actual gait speed
-
-# train_mu_all, train_labels_all, val_mu_all, val_labels_all = uTraining.plot_distance_vs_gait_speed(model, train_loader, val_loader, device)
-
-train_mu_all, train_labels_all, val_mu_all, val_labels_all = uTraining.plot_linear_fit(model, allOpenCap_loader, allOpenCap_loader, device)
+# # %% Scatterplot of distance vs actual gait speed
 #
-# # %% UMAP Visualization
-uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
-# uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Validation")
+# train_mu_all, train_labels_all, val_mu_all, val_labels_all = uTraining.plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True)
 #
+#
+# # # %% UMAP Visualization
+# # uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
 # uTraining.plot_latent_space_all_disorders(model, train_loader, device)
 # uTraining.plot_latent_space_all_disorders(model, val_loader, device)
+# #
+# # uTraining.plot_latent_space_all_disorders(model, train_loader, device)
+# # uTraining.plot_latent_space_all_disorders(model, val_loader, device)
 
 # %% Get all healthy mu
 train_mu_healthy, train_labels_healthy, val_mu_healthy, val_labels_healthy = uTraining.plot_linear_fit(model, train_loader_healthy, val_loader_healthy, device)
@@ -264,151 +241,43 @@ ave_mu = np.mean(train_mu_healthy, axis=0)
 std_mu = np.std(train_mu_healthy, axis=0)
 # plot the average and std as a bar plot with error bars
 plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu)), y=ave_mu, color="blue", yerr=std_mu/3) # Dividing std by 3 to get a smaller error bar for visualization
+sns.barplot(x=np.arange(len(ave_mu)), y=ave_mu, color="blue", yerr=std_mu)
 plt.ylim(-3, 3)
 plt.xlabel("Latent Dimension")
 plt.ylabel("Value")
-plt.title("Latent Space Representation")
+plt.title("Latent Space Representation: Healthy Subjects")
 plt.show()
 
-# %% get all OA mu
-train_mu_OA, train_labels_OA, val_mu_OA, val_labels_OA = uTraining.plot_linear_fit(model, train_loader_HOA, val_loader_HOA, device)
+# %% Display Latent of all Subjects
+train_mu, train_labels, val_mu, val_labels = uTraining.plot_linear_fit(model, train_loader, val_loader, device)
 # get the average and std of mu
-ave_mu_OA = np.mean(train_mu_OA, axis=0)
-std_mu_OA = np.std(train_mu_OA, axis=0)
+ave_mu = np.mean(train_mu, axis=0)
+std_mu = np.std(train_mu, axis=0)
 # plot the average and std as a bar plot with error bars
 plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_OA)), y=ave_mu_OA, color="tan", yerr=std_mu_OA/3) # Dividing std by 3 to get a smaller error bar for visualization
+sns.barplot(x=np.arange(len(ave_mu)), y=ave_mu, color="blue", yerr=std_mu)
 plt.ylim(-3, 3)
 plt.xlabel("Latent Dimension")
 plt.ylabel("Value")
-plt.title("Latent Space Representation")
+plt.title("Latent Space Representation: All Subjects")
 plt.show()
-
-# %% get all stroke mu
-train_mu_stroke, train_labels_stroke, val_mu_stroke, val_labels_stroke = uTraining.plot_linear_fit(model, train_loader_stroke, val_loader_stroke, device)
-# get the average and std of mu
-ave_mu_stroke = np.mean(train_mu_stroke, axis=0)
-std_mu_stroke = np.std(train_mu_stroke, axis=0)
-# plot the average and std as a bar plot with error bars
-plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_stroke)), y=ave_mu_stroke, color="purple", yerr=std_mu_stroke/3) # Dividing std by 3 to get a smaller error bar for visualization
-plt.ylim(-3, 3)
-plt.xlabel("Latent Dimension")
-plt.ylabel("Value")
-plt.title("Latent Space Representation")
-plt.show()
-
-# %% get all CP mu
-train_mu_CP, train_labels_CP, val_mu_CP, val_labels_CP = uTraining.plot_linear_fit(model, train_loader_CP, val_loader_CP, device)
-# get the average and std of mu
-ave_mu_CP = np.mean(train_mu_CP, axis=0)
-std_mu_CP = np.std(train_mu_CP, axis=0)
-# plot the average and std as a bar plot with error bars
-plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_CP)), y=ave_mu_CP, color="red", yerr=std_mu_CP/3) # Dividing std by 3 to get a smaller error bar for visualization
-plt.ylim(-3, 3)
-plt.xlabel("Latent Dimension")
-plt.ylabel("Value")
-plt.title("Latent Space Representation")
-plt.show()
-
-# %% get all FSHD mu
-train_mu_FSHD, train_labels_FSHD, val_mu_FSHD, val_labels_FSHD = uTraining.plot_linear_fit(model, loader_FSHD, loader_FSHD, device)
-# get the average and std of mu
-ave_mu_FSHD = np.mean(train_mu_FSHD, axis=0)
-std_mu_FSHD = np.std(train_mu_FSHD, axis=0)
-# plot the average and std as a bar plot with error bars
-plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_FSHD)), y=ave_mu_FSHD, color="red", yerr=std_mu_FSHD/3) # Dividing std by 3 to get a smaller error bar for visualization
-plt.ylim(-3, 3)
-plt.xlabel("Latent Dimension")
-plt.ylabel("Value")
-plt.title("Latent Space Representation")
-plt.show()
-
-# %% get all DM mu
-train_mu_DM, train_labels_DM, val_mu_DM, val_labels_DM = uTraining.plot_linear_fit(model, loader_DM, loader_DM, device)
-# get the average and std of mu
-ave_mu_DM = np.mean(train_mu_DM, axis=0)
-std_mu_DM = np.std(train_mu_DM, axis=0)
-# plot the average and std as a bar plot with error bars
-plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_DM)), y=ave_mu_DM, color="green", yerr=std_mu_DM/3) # Dividing std by 3 to get a smaller error bar for visualization
-plt.ylim(-3, 3)
-plt.xlabel("Latent Dimension")
-plt.ylabel("Value")
-plt.title("Latent Space Representation")
-plt.show()
-
-# %% get all opencap
-train_mu_opencap, train_labels_opencap, val_mu_opencap, val_labels_opencap = uTraining.plot_linear_fit(model, train_loader_OpenCap, val_loader_OpenCap, device)
-# get the average and std of mu
-ave_mu_opencap = np.mean(val_mu_opencap, axis=0)
-std_mu_opencap = np.std(val_mu_opencap, axis=0)
-# plot the average and std as a bar plot with error bars
-plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_opencap)), y=ave_mu_opencap, color="blue", yerr=std_mu_opencap/3) # Dividing std by 3 to get a smaller error bar for visualization
-plt.ylim(-3, 3)
-plt.xlabel("Latent Dimension")
-plt.ylabel("Value")
-plt.title("Latent Space Representation")
-plt.show()
-
-# %% get all Parkinson's
-train_mu_parkinson, train_labels_parkinson, val_mu_parkinson, val_labels_parkinson = uTraining.plot_linear_fit(model, loader_parkinson, loader_parkinson, device)
-# get the average and std of mu
-ave_mu_parkinson = np.mean(train_mu_parkinson, axis=0)
-std_mu_parkinson = np.std(train_mu_parkinson, axis=0)
-# plot the average and std as a bar plot with error bars
-plt.figure(figsize=(10, 6))
-sns.barplot(x=np.arange(len(ave_mu_parkinson)), y=ave_mu_parkinson, color="blue", yerr=std_mu_parkinson/3) # Dividing std by 3 to get a smaller error bar for visualization
-plt.ylim(-3, 3)
-plt.xlabel("Latent Dimension")
-plt.ylabel("Value")
-plt.title("Latent Space Representation")
-plt.show()
-
-
-
-
-
 
 # %% Make Dataloaders specifically for surgical effect computation
-surgical_dataset_path = [r"C:/Users/MoBL2/DATA/AddBiomechanics/Bertaux_processed"]
-surgical_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
-                 'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra']
-surgical_train_loader, surgical_val_loader, surgical_test_loader = makeDataset(surgical_dataset_path, surgical_angles, batch_size=64, split_ratio=hipOA_split_ratio)
-
-# # Define a vae model for surgical effect computation
-# surgical_model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
-#                                                 num_masked=joint_masks, timepoint_mask=timepoint_masks).to(device)
-# surgical_optimizer = torch.optim.Adam(surgical_model.parameters(), lr=learning_rate, weight_decay=weight_decay)
-#
-# # Train the model
-# surgical_train_losses, surgical_val_losses = uTraining.train_vae(surgical_model, surgical_optimizer, surgical_train_loader, surgical_val_loader, device, numJoints, time_steps, num_epochs, scale_cache)
-# uModels.plot_losses(surgical_train_losses, surgical_val_losses)
-# uTraining.plot_reconstruction(surgical_model, surgical_train_loader, surgical_val_loader, device, surgical_angles, 16)
-# train_mu_all_surgical, train_labels_all_surgical, val_mu_all_surgical, val_labels_all_surgical = uTraining.plot_linear_fit(surgical_model, surgical_train_loader, surgical_val_loader, device, subjectTags=False)
-# uTraining.plot_latent_space(train_mu_all_surgical, train_labels_all_surgical, title="Hip OA Latent Space UMAP Projection: Training")
-# uTraining.plot_latent_space(val_mu_all_surgical, val_labels_all_surgical, title="Hip OA Latent Space UMAP Projection: Validation")
-
+# Make dataloaders for surgery
+train_loader_surgery, val_loader_surgery = makeDataset(HOA_datasets, lower_body_angles, batch_size=batch_size)
 
 # Compute surgical effect using only training data
-surgical_effect, surgical_train_avg_pre, surgical_train_avg_post = uSurgery.compute_surgical_effect(surgical_train_loader)
-_, surgical_val_avg_pre, surgical_val_avg_post = uSurgery.compute_surgical_effect(surgical_val_loader)
-_, surgical_test_avg_pre, surgical_test_avg_post = uSurgery.compute_surgical_effect(surgical_test_loader)
+surgical_effect, surgical_train_avg_pre, surgical_train_avg_post = uSurgery.compute_surgical_effect(train_loader_surgery)
+_, surgical_val_avg_pre, surgical_val_avg_post = uSurgery.compute_surgical_effect(val_loader_surgery)
 
 # Compute RMSE for train, val, and test
-surgical_train_rmse, surgical_train_mae = uSurgery.compute_rmse(surgical_train_loader, surgical_effect)
-surgical_val_rmse, surgical_val_mae = uSurgery.compute_rmse(surgical_val_loader, surgical_effect)
-surgical_test_rmse, surgical_test_mae = uSurgery.compute_rmse(surgical_test_loader, surgical_effect)
+surgical_train_rmse, surgical_train_mae = uSurgery.compute_rmse(train_loader_surgery, surgical_effect)
+surgical_val_rmse, surgical_val_mae = uSurgery.compute_rmse(val_loader_surgery, surgical_effect)
 
 # %% Train a surgical predictor
 
 # Define the Transistor model
-zTransistor = uModels.Z_to_Zprime(z_dims, hidden_layers=[32], dropout=0.1).to(device)
+zTransistor = uModels.Z_to_Zprime(z_dims, hidden_layers=surgical_hidden_layers, dropout=0.1).to(device)
 zTransistor_optimizer = torch.optim.Adam(zTransistor.parameters(), lr=1e-3)
 zTransistor = uSurgery.predict_reconstruction(zTransistor, zTransistor_optimizer, model, surgical_train_avg_pre, surgical_train_avg_post, device, numJoints, time_steps, zTrans_epochs, verbose=True)
 zTransistor.eval()
@@ -424,7 +293,6 @@ zTransistor.eval()
 
 z_rmse_train, z_mae_train = uSurgery.evaluate_model(zTransistor, model, surgical_train_avg_pre, surgical_train_avg_post, device)
 z_rmse_val, z_mae_val = uSurgery.evaluate_model(zTransistor, model, surgical_val_avg_pre, surgical_val_avg_post, device)
-z_rmse_test, z_mae_test = uSurgery.evaluate_model(zTransistor, model, surgical_test_avg_pre, surgical_test_avg_post, device)
 
 # z_rmse_train_surgery, _ = uSurgery.evaluate_model(zTransistor_surgery, surgical_model, surgical_train_avg_pre, surgical_train_avg_post, device)
 # z_rmse_val_surgery, _ = uSurgery.evaluate_model(zTransistor_surgery, surgical_model, surgical_val_avg_pre, surgical_val_avg_post, device)
@@ -437,13 +305,11 @@ def mean_se(rmse_dict):
     se = np.std(values, ddof=1) / np.sqrt(len(values))  # Standard error
     return mean, se
 
-# Compute means and standard errors
-surgical_train_mean, surgical_train_se = mean_se(surgical_train_rmse)
-surgical_val_mean, surgical_val_se = mean_se(surgical_val_rmse)
-surgical_test_mean, surgical_test_se = mean_se(surgical_test_rmse)
-z_train_mean, z_train_se = mean_se(z_rmse_train)
-z_val_mean, z_val_se = mean_se(z_rmse_val)
-z_test_mean, z_test_se = mean_se(z_rmse_test)
+# # Compute means and standard errors
+# surgical_train_mean, surgical_train_se = mean_se(surgical_train_rmse)
+# surgical_val_mean, surgical_val_se = mean_se(surgical_val_rmse)
+# z_train_mean, z_train_se = mean_se(z_rmse_train)
+# z_val_mean, z_val_se = mean_se(z_rmse_val)
 # z_train_mean_surgery, z_train_se_surgery = mean_se(z_rmse_train_surgery)
 # z_val_mean_surgery, z_val_se_surgery = mean_se(z_rmse_val_surgery)
 # z_test_mean_surgery, z_test_se_surgery = mean_se(z_rmse_test_surgery)
@@ -464,16 +330,13 @@ z_test_mean, z_test_se = mean_se(z_rmse_test)
 # %% Calculating means and standard errors for MAE
 surgical_train_mean_mae, surgical_train_se_mae = mean_se(surgical_train_mae)
 surgical_val_mean_mae, surgical_val_se_mae = mean_se(surgical_val_mae)
-surgical_test_mean_mae, surgical_test_se_mae = mean_se(surgical_test_mae)
 z_train_mean_mae, z_train_se_mae = mean_se(z_mae_train)
 z_val_mean_mae, z_val_se_mae = mean_se(z_mae_val)
-z_test_mean_mae, z_test_se_mae = mean_se(z_mae_test)
 
 # Print results
 print()
 print(f"Average Surgery Train MAE: {surgical_train_mean_mae:.4f} ± {surgical_train_se_mae:.4f}")
 print(f"Average Surgery Validation MAE: {surgical_val_mean_mae:.4f} ± {surgical_val_se_mae:.4f}")
-print(f"Average Surgery Test MAE: {surgical_test_mean_mae:.4f} ± {surgical_test_se_mae:.4f}")
 print()
 print(f"Foundational Model Predicted Train MAE: {z_train_mean_mae:.4f} ± {z_train_se_mae:.4f}")
 print(f"Foundational Model Predicted Validation MAE: {z_val_mean_mae:.4f} ± {z_val_se_mae:.4f}")
@@ -508,116 +371,854 @@ savePath_post_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\predicted_recon.
 savePath_surgical = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\gen_surgical_effect.mot"
 uSurgery.save_random_post_stride(surgical_effect, surgical_train_avg_pre, surgical_train_avg_post, savePath_post, savePath_surgical, savePath_post_recon, model, zTransistor, all_angles[:-6], device)
 
-# %% Parkinsons Classification
+# # %% Parkinsons Classification
 #
-# # Load the Parkinson's dataset
-# parkinsons_dataset_path = [r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_processed"]
-# parkinsons_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-#                  'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
-#                  'subtalar_angle_ips', 'mtp_angle_ips', 'hip_flexion_contra', 'hip_adduction_contra',
-#                  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
-#                  'mtp_angle_contra', 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_r',
-#                  'arm_add_r', 'arm_rot_r', 'elbow_flex_r', 'pro_sup_r', 'arm_flex_l', 'arm_add_l', 'arm_rot_l',
-#                  'elbow_flex_l', 'pro_sup_l', 'xAnkle_ips', 'yAnkle_ips', 'zAnkle_ips', 'xAnkle_contra', 'yAnkle_contra',
-#                  'zAnkle_contra']
-#
-# parkinsons_train_loader, parkinsons_val_loader, parkinsons_test_loader = makeDataset(parkinsons_dataset_path, parkinsons_angles, batch_size=64)
-# mu_dict, prepost_dict = uPD.get_mu_values(model, parkinsons_train_loader, device)
-# mu_dict_val, prepost_dict_val = uPD.get_mu_values(model, parkinsons_val_loader, device)
-# mu_dict_test, prepost_dict_test = uPD.get_mu_values(model, parkinsons_test_loader, device)
-# kmeans_dict, all_mu_values, predicted_labels, true_labels = uPD.kmeans_clustering(mu_dict, prepost_dict, num_clusters=2)
-# kmeans_dict_val, all_mu_values_val, predicted_labels_val, true_labels_val = uPD.kmeans_clustering(mu_dict_val, prepost_dict_val, num_clusters=2)
-#
-# # %% Visualize with UMAP
-# # uTraining.plot_latent_space(all_mu_values, true_labels, title="Latent Space UMAP Projection: Training True Class")
-# # uTraining.plot_latent_space(all_mu_values_val, true_labels_val, title="Latent Space UMAP Projection: Validation True Class")
-# # uTraining.plot_latent_space(all_mu_values, predicted_labels, title="Latent Space UMAP Projection: Training Pred Class")
-# # uTraining.plot_latent_space(all_mu_values_val, predicted_labels_val, title="Latent Space UMAP Projection: Validation Pred Class")
-#
-# # %% compute on/off distance
-# parkinsons_metadata_path = r"C:/Users/MoBL2/DATA/Boari/Metadata.xlsx"
-# healthy_mu_values = uTraining.healthy_mu_values(model, train_loader, device)
-# prepost_mu_values = uPD.get_prepost_mu_values(model, parkinsons_train_loader, device)
-# prepost_mu_values_val = uPD.get_prepost_mu_values(model, parkinsons_val_loader, device)
-# prepost_mu_values_test = uPD.get_prepost_mu_values(model, parkinsons_test_loader, device)
-# distances, delta_distances = uPD.calculate_distance_to_healthy(healthy_mu_values, prepost_mu_values)
-# distances_val, delta_distances_val = uPD.calculate_distance_to_healthy(healthy_mu_values, prepost_mu_values_val)
-# distances_test, delta_distances_test = uPD.calculate_distance_to_healthy(healthy_mu_values, prepost_mu_values_test)
-#
-# # concatenate train and val dicts
-# all_distances = {**distances, **distances_val, **distances_test}
-# all_delta_distances = {**delta_distances, **delta_distances_val, **delta_distances_test}
-# PD_dict = uPD.add_metadata(all_delta_distances, parkinsons_metadata_path)
-#
+# mu_dict, prepost_dict = uPD.get_mu_values(model, loader_parkinson, device)
+
+# %% Visualize with UMAP
+# uTraining.plot_latent_space(all_mu_values, true_labels, title="Latent Space UMAP Projection: Training True Class")
+# uTraining.plot_latent_space(all_mu_values_val, true_labels_val, title="Latent Space UMAP Projection: Validation True Class")
+# uTraining.plot_latent_space(all_mu_values, predicted_labels, title="Latent Space UMAP Projection: Training Pred Class")
+# uTraining.plot_latent_space(all_mu_values_val, predicted_labels_val, title="Latent Space UMAP Projection: Validation Pred Class")
+
+# %% compute on/off distance
+parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
+healthy_mu_values = uTraining.healthy_mu_values(model, train_loader, device)
+prepost_mu_values = uPD.get_prepost_mu_values(model, loader_parkinson, device)
+distances, delta_distances = uPD.calculate_distance_to_healthy(healthy_mu_values, prepost_mu_values)
+
+PD_dict = uPD.add_metadata(distances, parkinsons_metadata_path)
+
 # # %% Plot distance vs UPDRS
 # uPD.plot_distance_vs_UPDRS(PD_dict)
+
+# %% Plot distance vs UPDRS
+PD_dict_seperate = uPD.add_metadata_separate_updrs(distances, parkinsons_metadata_path)
+
+# %%
+uPD.plot_off_distance_vs_updrs(PD_dict_seperate)
+uPD.plot_on_distance_vs_updrs(PD_dict_seperate)
+uPD.plot_both_on_off_distance_vs_updrs(PD_dict_seperate)
+
+# %% Gait Speed vs UPDRS
+gait_speeds = uPD.get_prepost_gait_speeds(loader_parkinson, device)
+
+uPD.plot_all_gait_speed_vs_updrs(PD_dict_seperate, gait_speeds)
 #
-# # %% Plot distance vs UPDRS
-# PD_dict_seperate = uPD.add_metadata_separate_updrs(all_distances, parkinsons_metadata_path)
-# uPD.plot_off_distance_vs_updrs(PD_dict_seperate)
-# uPD.plot_on_distance_vs_updrs(PD_dict_seperate)
-# uPD.plot_both_on_off_distance_vs_updrs(PD_dict_seperate)
-#
-# # %% Gait Speed vs UPDRS
-# patient_gait_speeds_train = uPD.get_prepost_gait_speeds(parkinsons_train_loader, device)
-# patient_gait_speeds_val = uPD.get_prepost_gait_speeds(parkinsons_val_loader, device)
-# patient_gait_speeds_test = uPD.get_prepost_gait_speeds(parkinsons_test_loader, device)
-# gait_speeds = {**patient_gait_speeds_train, **patient_gait_speeds_val, **patient_gait_speeds_test}
-#
-# # uPD.plot_all_gait_speed_vs_updrs(PD_dict_seperate, gait_speeds)
-#
-#
+
 # # %% ASB Plotting
 # plot_combined_figure(df_melted_val, PD_dict, significance_val, distance_metric="MAE")
 # plot_combined_figure_whole_body(df_melted_val, PD_dict, significance_val, gait_speeds, distance_metric="MAE")
 # plot_combined_figure_raw_UPDRS(df_melted_val, PD_dict_seperate, significance_val, distance_metric="MAE")
 # fig = plot_separate_figures_raw_UPDRS(df_melted_val, PD_dict_seperate, significance_val, gait_speed_dict=gait_speeds, distance_metric="MAE")
-#
+
+# %% mu vs UPDRS
+uPD.leave_one_out_linear_regression_and_plot(prepost_mu_values, PD_dict_seperate)
+
+# mu vs change UPDRS (trained on raw to predict change. is not trained on change)
+uPD.leave_one_out_predict_change(prepost_mu_values, PD_dict_seperate)
+
 # #save fig
-# fig.savefig("HipOA_MAE_1.svg", format="svg", bbox_inches="tight")
-# # %% Neuromuscular Disorders
-# # Load the datasets
-# NM_dataset_path = [r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed_healthy",
-#                               r"C:\Users\MoBL2\DATA\CleanedStrides\ScottNM_processed"]
-# NM_file_path = r"C:\Users\MoBL2\DATA\AddBiomechanics\ScottNM\Metadata.csv"
-# NM_angles = all_angles
-# NM_train_loader, NM_val_loader, NM_test_loader = makeDataset(NM_dataset_path, NM_angles, batch_size=64)
-# healthy_mu_avg_train, FSHD_mu_avg_train, DM_mu_avg_train = uNM.get_NM_mu_values(model, NM_train_loader, device)
-# healthy_mu_avg_val, FSHD_mu_avg_val, DM_mu_avg_val = uNM.get_NM_mu_values(model, NM_val_loader, device)
-# healthy_mu_avg_test, FSHD_mu_avg_test, DM_mu_avg_test = uNM.get_NM_mu_values(model, NM_test_loader, device)
+# fig.savefig("PD_MAE_1.svg", format="svg", bbox_inches="tight")
+
+# %% Neuromuscular Disorders
+# Load the datasets
+NM_file_path = r"C:\Users\MoBL2\DATA\AddBiomechanics\ScottNM\Metadata.csv"
+NM_features_path = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv"
+healthy_mu, FSHD_mu, DM_mu = uNM.get_NM_mu_values(model, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
+
+# Get the average and std of mu
+healthy_mu_list = [v['mu'] for v in healthy_mu.values()]
+healthy_mu_avg = np.mean(healthy_mu_list, axis=0)
+healthy_mu_std = np.std(healthy_mu_list, axis=0)
+FSHD_mu_list = [v['mu'] for v in FSHD_mu.values()]
+FSHD_mu_avg = np.mean(FSHD_mu_list, axis=0)
+FSHD_mu_std = np.std(FSHD_mu_list, axis=0)
+DM_mu_list = [v['mu'] for v in DM_mu.values()]
+DM_mu_avg = np.mean(DM_mu_list, axis=0)
+DM_mu_std = np.std(DM_mu_list, axis=0)
+
+# Get general healthy mu
+ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy, device)
+
+# Get the average and std of mu
+ALL_healthy_mu_avg = np.mean(ALL_healthy_mu, axis=0)
+ALL_healthy_mu_std = np.std(ALL_healthy_mu, axis=0)
+
+# # Display the latent space representation of reference healthy subjects with error bars
+# plt.figure(figsize=(10, 6))
+# sns.barplot(x=np.arange(len(ALL_healthy_mu_avg)), y=ALL_healthy_mu_avg, color="blue", yerr=ALL_healthy_mu_std)
+# plt.ylim(-3, 3)
+# plt.xlabel("Latent Dimension")
+# plt.ylabel("Value")
+# plt.title("Latent Space Representation: Reference Healthy Subjects")
+# plt.show()
 #
-# # Get general healthy mu
-# ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader, device)
+# # Display the latent space representation of OpenCap healthy subjects with error bars
+# plt.figure(figsize=(10, 6))
+# sns.barplot(x=np.arange(len(healthy_mu_avg)), y=healthy_mu_avg, color="blue", yerr=healthy_mu_std)
+# plt.ylim(-3, 3)
+# plt.xlabel("Latent Dimension")
+# plt.ylabel("Value")
+# plt.title("Latent Space Representation: OpenCap Healthy Subjects")
+# plt.show()
 #
-# # Calculate distances
-# healthy_distance_train = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_avg_train)
-# FSHD_distance_train = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_avg_train)
-# DM_distance_train = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_avg_train)
-# healthy_distance_val = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_avg_val)
-# FSHD_distance_val = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_avg_val)
-# DM_distance_val = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_avg_val)
-# healthy_distance_test = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_avg_test)
-# FSHD_distance_test = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_avg_test)
-# DM_distance_test = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_avg_test)
+# # Display the latent space representation of FSHD subjects with error bars
+# plt.figure(figsize=(10, 6))
+# sns.barplot(x=np.arange(len(FSHD_mu_avg)), y=FSHD_mu_avg, color="blue", yerr=FSHD_mu_std)
+# plt.ylim(-3, 3)
+# plt.xlabel("Latent Dimension")
+# plt.ylabel("Value")
+# plt.title("Latent Space Representation: FSHD Subjects")
+# plt.show()
 #
-# # uNM.plot_NM_vs_distances(healthy_distance_train, FSHD_distance_train, DM_distance_train, title="GIS Across Muscular Dystrophies: Training")
-# # uNM.plot_NM_vs_distances(healthy_distance_val, FSHD_distance_val, DM_distance_val, title="GIS Across Muscular Dystrophies: Validation")
-# # uNM.plot_NM_vs_distances(healthy_distance_test, FSHD_distance_test, DM_distance_test, title="GIS Across Muscular Dystrophies: Test")
+# # Display the latent space representation of DM subjects with error bars
+# plt.figure(figsize=(10, 6))
+# sns.barplot(x=np.arange(len(DM_mu_avg)), y=DM_mu_avg, color="blue", yerr=DM_mu_std)
+# plt.ylim(-3, 3)
+# plt.xlabel("Latent Dimension")
+# plt.ylabel("Value")
+# plt.title("Latent Space Representation: DM Subjects")
+# plt.show()
+
+
+
+# %% Plot the distance to healthy
+
+# Calculate distances
+healthy_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu)
+FSHD_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu)
+DM_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu)
+
+# uNM.plot_NM_vs_distances(healthy_distance_train, FSHD_distance_train, DM_distance_train, title="GIS Across Muscular Dystrophies: Training")
+# uNM.plot_NM_vs_distances(healthy_distance_val, FSHD_distance_val, DM_distance_val, title="GIS Across Muscular Dystrophies: Validation")
+# uNM.plot_NM_vs_distances(healthy_distance_test, FSHD_distance_test, DM_distance_test, title="GIS Across Muscular Dystrophies: Test")
+
+components, _ = uGDI.get_top_eigenvectors(train_loader_healthy, all_angles, analysis_angles, num_vectors=z_dims)
+healthy_svd_avg, FSHD_svd_avg, DM_svd_avg = uNM.get_NM_svd_values(components, loader_NM, val_loader_OpenCap, all_angles, analysis_angles)
+ALL_healthy_svd = uTraining.healthy_svd_values(components, train_loader_healthy, all_angles, analysis_angles)
+
+healthy_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, healthy_svd_avg)
+FSHD_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, FSHD_svd_avg)
+DM_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, DM_svd_avg)
+
+fig = uNM.plot_NM_vs_metric(healthy_distance, FSHD_distance, DM_distance, NM_file_path, metric="Deviation from Mean Unimpaired")
+fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
+uNM.plot_NM_vs_metric(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, metric="Gait Speed", method="Gait Speed")
+uNM.plot_NM_vs_metric(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, metric="TFT TUG", method="TFT")
+
+#save fig
+fig.savefig("DMU_VAE.svg", format="svg", bbox_inches="tight")
+fig2.savefig("DMU_SVD.svg", format="svg", bbox_inches="tight")
+
+uNM.plot_TFT_vs_distances(healthy_distance, FSHD_distance, DM_distance, NM_file_path, title="TFT Across Muscular Dystrophies")
+uNM.plot_TFT_vs_distances_nonLinear(healthy_distance, FSHD_distance, DM_distance, NM_file_path, title="TFT Across Muscular Dystrophies: Non-Linear")
+
+# uNM.plot_TFT_vs_distances(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, title="TFT Across Muscular Dystrophies: SVD")
+# uNM.plot_TFT_vs_distances_nonLinear(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, title="TFT Across Muscular Dystrophies: Non-Linear SVD")
+
+print()
+print()
+
+
+
+# %% SVM Classifying of NM
+print("Classifying NM disorders using SVM")
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'FSHD', 'DM'],
+            yticklabels=['Healthy', 'FSHD', 'DM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs FSHD vs DM: mu")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD', 'DM']))
+
+# SVM Classifying of FSHD vs DM
+X = []
+y = []
+
+label_map = {'FSHD': 0, 'DM': 1}
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['FSHD', 'DM'],
+            yticklabels=['FSHD', 'DM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("FSHD vs DM: mu")
+print(classification_report(all_y_true, all_y_pred, target_names=['FSHD', 'DM']))
+
+# SVM Classifying of Healthy vs DM
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'DM': 1}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'DM'],
+            yticklabels=['Healthy', 'DM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs DM: mu")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'DM']))
+
+
+# SVM Classifying of Healthy vs DM
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'FSHD': 1}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'FSHD'],
+            yticklabels=['Healthy', 'FSHD'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs FSHD: mu")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD']))
+
+# SVM Classifying of unimpaired vs NM
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 1}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'NM'],
+            yticklabels=['Healthy', 'NM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs NM: mu")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
+
+
+# # %% using parkers features
+# print("Classifying NM disorders using SVM")
+# X = []
+# y = []
 #
-# aggregated_healthy_distance = {**healthy_distance_train, **healthy_distance_val, **healthy_distance_test}
-# aggregated_FSHD_distance = {**FSHD_distance_train, **FSHD_distance_val, **FSHD_distance_test}
-# aggregated_DM_distance = {**DM_distance_train, **DM_distance_val, **DM_distance_test}
-# fig = uNM.plot_NM_vs_metric(aggregated_healthy_distance, aggregated_FSHD_distance, aggregated_DM_distance, NM_file_path, metric="Deviation from Mean Unimpaired")
-# uNM.plot_NM_vs_metric(aggregated_healthy_distance, aggregated_FSHD_distance, aggregated_DM_distance, NM_file_path, metric="Gait Speed")
-# uNM.plot_NM_vs_metric(aggregated_healthy_distance, aggregated_FSHD_distance, aggregated_DM_distance, NM_file_path, metric="TFT TUG")
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
 #
-# #save fig
-# fig.savefig("NM_vs_DMU_1.svg", format="svg", bbox_inches="tight")
+# for mu in healthy_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['Healthy'])
 #
-# uNM.plot_TFT_vs_distances(aggregated_healthy_distance, aggregated_FSHD_distance, aggregated_DM_distance, NM_file_path, title="TFT Across Muscular Dystrophies")
+# for mu in FSHD_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['FSHD'])
 #
-# # %% Save the model
-# torch.save(model.state_dict(), "model_test.pth")
+# for mu in DM_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'FSHD', 'DM'],
+#             yticklabels=['Healthy', 'FSHD', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: parker_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs FSHD vs DM: parker_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD', 'DM']))
+#
+# # SVM Classifying of FSHD vs DM
+# X = []
+# y = []
+#
+# label_map = {'FSHD': 0, 'DM': 1}
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['FSHD', 'DM'],
+#             yticklabels=['FSHD', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: parker_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("FSHD vs DM: parker_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['FSHD', 'DM']))
+#
+# # SVM Classifying of Healthy vs DM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'DM': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'DM'],
+#             yticklabels=['Healthy', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: parker_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs DM: parker_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'DM']))
+#
+#
+# # SVM Classifying of Healthy vs DM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['FSHD'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'FSHD'],
+#             yticklabels=['Healthy', 'FSHD'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: parker_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs FSHD: parker_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD']))
+#
+# # SVM Classifying of unimpaired vs NM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['parker_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'NM'],
+#             yticklabels=['Healthy', 'NM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: parker_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs NM: parker_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
+
+
+# # %% SVM with Gait speed
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X).reshape(-1, 1)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'FSHD', 'DM'],
+#             yticklabels=['Healthy', 'FSHD', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: Gait Speed')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs FSHD vs DM: gait speed")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD', 'DM']))
+#
+# # SVM Classifying of FSHD vs DM
+# X = []
+# y = []
+#
+# label_map = {'FSHD': 0, 'DM': 1}
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X).reshape(-1, 1)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['FSHD', 'DM'],
+#             yticklabels=['FSHD', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: Gait Speed')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("FSHD vs DM: gait speed")
+# print(classification_report(all_y_true, all_y_pred, target_names=['FSHD', 'DM']))
+#
+#
+# # SVM Classifying of unimpaired vs NM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['gait_speed'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X).reshape(-1, 1)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'NM'],
+#             yticklabels=['Healthy', 'NM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: Gait Speed')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs NM: gait speed")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
+
+
+# %% Save the model
+torch.save(model.state_dict(), "model_test.pth")
 
 # %% Pie Chart
 import matplotlib.pyplot as plt
@@ -695,15 +1296,6 @@ count_under_18 = (unique_patients['age'] < 18).sum()
 count_under_18 -= (unique_patients['age'] == -1).sum()
 
 metadata_df = val_loader_healthy.dataset.metadata
-unique_patients = metadata_df.drop_duplicates(subset='patientId')
-# Count the number of unique participants >= 65 years old
-count_65_or_older += (unique_patients['age'] >= 65).sum()
-count_65_or_older += (unique_patients['age'] == -1).sum()
-# Count the number of unique participants < 18 years old
-count_under_18 += (unique_patients['age'] < 18).sum()
-count_under_18 -= (unique_patients['age'] == -1).sum()
-
-metadata_df = test_loader_healthy.dataset.metadata
 unique_patients = metadata_df.drop_duplicates(subset='patientId')
 # Count the number of unique participants >= 65 years old
 count_65_or_older += (unique_patients['age'] >= 65).sum()

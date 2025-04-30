@@ -7,6 +7,8 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 from scipy import stats
 from scipy.stats import gaussian_kde
+from torch.backends.mkl import verbose
+
 from utils import numpy_to_storage, lowpass_filter
 
 
@@ -67,9 +69,9 @@ def save_random_post_stride(surgical_effect, pre_avg_data, post_avg_data, savepa
     with torch.no_grad():
         _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0).to(device))
         mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
-        z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
+        # z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
 
-        xPrime_recon = vae.decoder(z_prime)
+        xPrime_recon = vae.decoder(mu_prime)
         xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
         # Apply the unnormalization
         xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean
@@ -170,10 +172,10 @@ def predict_reconstruction(zTransistor, zOptim, vae, pre_avg_data, post_avg_data
                 mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
 
                 # Reparameterize mu_prime to get z_prime
-                z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
+                # z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
 
                 # Decode z_prime to get the reconstructed post data
-                xPrime_recon = vae.decoder(z_prime)
+                xPrime_recon = vae.decoder(mu_prime)
                 xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
                 xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean  # Unnormalize the data
 
@@ -221,10 +223,10 @@ def evaluate_model(zTransistor, vae, pre_avg_data, post_avg_data, device):
             mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
 
             # Reparameterize mu_prime to get z_prime
-            z_prime = vae.reparameterization(mu_prime, log_var_pre)
+            # z_prime = vae.reparameterization(mu_prime, log_var_pre)
 
             # Decode z_prime to get the reconstructed post data
-            xPrime_recon = vae.decoder(z_prime)
+            xPrime_recon = vae.decoder(mu_prime)
             xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
             xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean  # Unnormalize the data
 
@@ -483,4 +485,106 @@ def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, da
     plt.show()
 
     return df_melted, significance
+
+# Predicting recon with SVD
+def predict_recon_SVD(zTransistor, zOptim, gait_components, pre_avg_data, post_avg_data, device, epochs, all_joints, desired_joints, verbose=False):
+    zTransistor.train()
+
+    # only use the desired joints in the pre and post data
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]  # Get indices of desired joints
+    pre_avg_data = {k: v[:, joint_indices] for k, v in pre_avg_data.items()}
+    post_avg_data = {k: v[:, joint_indices] for k, v in post_avg_data.items()}
+
+    for epoch in range(epochs):
+        total_loss = 0
+        num_batches = 0
+
+        for patient_id in pre_avg_data.keys():
+            if patient_id in post_avg_data:
+                pre_avg = pre_avg_data[patient_id].to(device)
+                post_avg = post_avg_data[patient_id].to(device)
+                gait_components = gait_components.to(device)
+
+                # Flatten to (1, T*J)
+                pre_flat = pre_avg.view(1, -1)
+                post_flat = post_avg.view(1, -1)
+
+                # Project to low-dim space
+                c_pre = pre_flat @ gait_components  # Shape: (1, num_components)
+
+                # Predict low-dim post-op
+                zTransistor.zero_grad()
+                c_post_pred = zTransistor(c_pre)  # Shape: (1, num_components)
+
+                # Reconstruct full post-op time series from predicted low-dim
+                post_recon_flat = c_post_pred @ gait_components.T  # Back to (1, T*J)
+                post_recon = post_recon_flat.view_as(post_avg)  # Reshape to (T, J)
+
+                # Optional: mask out invalid joints (like you did in the VAE version)
+                valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)
+                post_recon_masked = post_recon[:, valid_mask]
+                post_avg_masked = post_avg[:, valid_mask]
+
+                # Compute L1 loss in full kinematic space
+                loss = F.l1_loss(post_recon_masked, post_avg_masked)
+                loss.backward()
+                zOptim.step()
+
+                total_loss += loss.item()
+                num_batches += 1
+
+        avg_loss = total_loss / num_batches if num_batches > 0 else 0
+        if verbose:
+            print(f"Epoch {epoch+1}, Avg MAE in post-kinematics: {avg_loss:.6f}")
+
+    return zTransistor
+
+def evaluate_model_SVD(zTransistor, gait_components, pre_avg_data, post_avg_data, device, all_joints, desired_joints):
+    """Evaluates the SVD-based zTransistor model by computing RMSE and MAE for each patient."""
+    zTransistor.eval()  # Set zTransistor to evaluation mode
+
+    # only use the desired joints in the pre and post data
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]  # Get indices of desired joints
+    pre_avg_data = {k: v[:, joint_indices] for k, v in pre_avg_data.items()}
+    post_avg_data = {k: v[:, joint_indices] for k, v in post_avg_data.items()}
+
+
+    rmse_dict = {}
+    mae_dict = {}
+
+    for patient_id in pre_avg_data.keys():
+        if patient_id in post_avg_data:
+            pre_avg = pre_avg_data[patient_id].to(device)
+            post_avg = post_avg_data[patient_id].to(device)
+            gait_components = gait_components.to(device)
+
+            with torch.no_grad():
+                # Flatten to (1, T*J)
+                pre_flat = pre_avg.view(1, -1)
+                post_flat = post_avg.view(1, -1)
+
+                # Project pre-op to low-dimensional space
+                c_pre = pre_flat @ gait_components  # (1, num_components)
+
+                # Predict post-op low-dimensional representation
+                c_post_pred = zTransistor(c_pre)  # (1, num_components)
+
+                # Reconstruct high-dimensional post-op data
+                post_recon_flat = c_post_pred @ gait_components.T  # (1, T*J)
+                post_recon = post_recon_flat.view_as(post_avg)  # (T, J)
+
+                # Apply mask if needed
+                valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)
+                post_recon_masked = post_recon[:, valid_mask]
+                post_avg_masked = post_avg[:, valid_mask]
+
+                # Compute RMSE and MAE
+                mse = F.mse_loss(post_recon_masked, post_avg_masked)
+                rmse = torch.sqrt(mse + 1e-8).item()
+                mae = F.l1_loss(post_recon_masked, post_avg_masked).item()
+
+                rmse_dict[patient_id] = rmse
+                mae_dict[patient_id] = mae
+
+    return rmse_dict, mae_dict
 

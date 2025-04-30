@@ -6,14 +6,40 @@ import utilsTraining as uTraining
 from collections import defaultdict
 import torch
 import numpy as np
+import torch.nn.functional as F
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score
+from sklearn.preprocessing import PolynomialFeatures
 
-def get_NM_mu_values(vae, data_loader, device):
+def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
     vae.eval()
     healthy_values = defaultdict(list)
     FSHD_values = defaultdict(list)
     DM_values = defaultdict(list)
 
-    for batch in data_loader:
+    if add_meta is not None:
+        parker_features_df = pd.read_csv(r'C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv')
+        parker_features_df['ID'] = parker_features_df['ID'].astype(str)  # Ensure ID is string
+
+    for batch in NM_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features)
+
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            gait_speed = metadata[i]['gait_speed']
+
+            if metadata[i]['subjectTags'] == '[\'healthy\']':
+                healthy_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
+            elif metadata[i]['subjectTags'] == '[\'FSHD\']':
+                FSHD_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
+            elif metadata[i]['subjectTags'] == '[\'DM\']':
+                DM_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
+
+    for batch in healthy_loader:
         features, metadata = batch['features'], batch['metadata']
         features = features.to(device)
 
@@ -45,7 +71,78 @@ def get_NM_mu_values(vae, data_loader, device):
     FSHD_avg = compute_avg(FSHD_values)
     DM_avg = compute_avg(DM_values)
 
+    if add_meta is not None:
+        def add_parker_features(avg_dict):
+            for patient_id in avg_dict.keys():
+                # Select all rows for this patient ID
+                rows = parker_features_df[parker_features_df['ID'] == patient_id]
+                if not rows.empty:
+                    # Take the mean of all feature rows for this patient (if multiple days)
+                    parker_feats = rows.drop(columns=['ID', 'day']).mean(axis=0).values
+                    avg_dict[patient_id]['parker_features'] = parker_feats
+                else:
+                    # If no features found, set to None or a vector of NaNs (depends on your preference)
+                    avg_dict[patient_id]['parker_features'] = np.full(parker_features_df.shape[1] - 2, np.nan)
+            return avg_dict
+
+        healthy_avg = add_parker_features(healthy_avg)
+        FSHD_avg = add_parker_features(FSHD_avg)
+        DM_avg = add_parker_features(DM_avg)
+
     return healthy_avg, FSHD_avg, DM_avg
+
+
+def get_NM_svd_values(components, NM_loader, healthy_loader, all_joints, desired_joints):
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]
+
+    healthy_values = defaultdict(list)
+    FSHD_values = defaultdict(list)
+    DM_values = defaultdict(list)
+
+    def process_batch(loader, values_dicts):
+        for batch in loader:
+            features, metadata = batch['features'], batch['metadata']
+            features = features[:, :, joint_indices]  # Select desired joints
+
+            # Flatten: (B, T, J) -> (B, T*J)
+            flat_features = features.reshape(features.shape[0], -1)
+
+            # Project onto components: (B, T*J) x (T*J, 15) -> (B, 15)
+            projected = torch.matmul(flat_features, components)
+
+            for i in range(len(metadata)):
+                patient_id = metadata[i]['patientId']
+                gait_speed = metadata[i]['gait_speed']
+                tag = metadata[i]['subjectTags']
+
+                vector = projected[i].cpu().numpy()
+
+                if tag == '[\'healthy\']':
+                    values_dicts['healthy'][patient_id].append((vector, gait_speed))
+                elif tag == '[\'FSHD\']':
+                    values_dicts['FSHD'][patient_id].append((vector, gait_speed))
+                elif tag == '[\'DM\']':
+                    values_dicts['DM'][patient_id].append((vector, gait_speed))
+
+    # Process both datasets
+    process_batch(NM_loader, {'healthy': healthy_values, 'FSHD': FSHD_values, 'DM': DM_values})
+    process_batch(healthy_loader, {'healthy': healthy_values, 'FSHD': FSHD_values, 'DM': DM_values})
+
+    def compute_avg(values_dict):
+        return {
+            patient_id: {
+                "mu": np.mean([x[0] for x in values], axis=0),
+                "gait_speed": np.mean([x[1] for x in values])
+            }
+            for patient_id, values in values_dict.items()
+        }
+
+    healthy_avg = compute_avg(healthy_values)
+    FSHD_avg = compute_avg(FSHD_values)
+    DM_avg = compute_avg(DM_values)
+
+    return healthy_avg, FSHD_avg, DM_avg
+
 
 
 def calculate_distance_to_healthy(healthy_mu, mu_dict):
@@ -61,7 +158,8 @@ def calculate_distance_to_healthy(healthy_mu, mu_dict):
     return distance_to_healthy
 
 
-def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, metric="Deviation from Mean Unimpaired"):
+
+def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, metric="Deviation from Mean Unimpaired", method="VAE"):
     metadata = pd.read_csv(path_to_metadata_csv)
     metadata = metadata.drop_duplicates(subset="ID", keep="first").set_index("ID")
 
@@ -177,15 +275,81 @@ def plot_TFT_vs_distances(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv
 
     df_melted = pd.DataFrame(data, columns=["Condition", "Distance", "tft_tug"])
 
-    # Scatterplot of tug vs distance
+    # Fit linear regression
+    X = df_melted["tft_tug"].values.reshape(-1, 1)
+    y = df_melted["Distance"].values
+    model = LinearRegression()
+    model.fit(X, y)
+    y_pred = model.predict(X)
+    r2 = r2_score(y, y_pred)
+
+    # Scatterplot with regression line
     fig, ax = plt.subplots(figsize=(8, 8))
-    sns.scatterplot(data=df_melted, x="tft_tug", y="Distance", hue="Condition", palette=["blue", "red", "green"], ax=ax)
+    sns.scatterplot(data=df_melted, x="tft_tug", y="Distance", hue="Condition",
+                    palette=["blue", "red", "green"], ax=ax)
+
+    # Plot line of best fit
+    x_vals = np.linspace(X.min(), X.max(), 100).reshape(-1, 1)
+    y_vals = model.predict(x_vals)
+    ax.plot(x_vals, y_vals, color='black', linestyle='--', label=f"Fit: $R^2$ = {r2:.2f}")
+
+    # Formatting
     ax.set_title(title)
     ax.set_ylabel("Gait Impairment Score (GIS)")
     ax.set_xlabel("TFT TUG (s)")
-    ax.grid(False, axis='y')
-    ax.grid(False, axis='x')
+    ax.grid(False)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
+    ax.legend()
+
+    plt.show()
+
+def plot_TFT_vs_distances_nonLinear(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv,
+                          title="GIS Across Muscular Dystrophies"):
+    metadata = pd.read_csv(path_to_metadata_csv)
+    metadata = metadata.drop_duplicates(subset="ID", keep="first").set_index("ID")
+
+    # Convert dictionaries to DataFrame
+    data = []
+    for patient_id, values in healthy_dict.items():
+        data.append(["Healthy", values["distance"], metadata.loc[patient_id, "tft_tug"]])
+    for patient_id, values in FSHD_dict.items():
+        data.append(["FSHD", values["distance"], metadata.loc[patient_id, "tft_tug"]])
+    for patient_id, values in DM_dict.items():
+        data.append(["DM", values["distance"], metadata.loc[patient_id, "tft_tug"]])
+
+    df_melted = pd.DataFrame(data, columns=["Condition", "Distance", "tft_tug"])
+
+    # Polynomial regression (2nd order)
+    X = df_melted["tft_tug"].values.reshape(-1, 1)
+    y = df_melted["Distance"].values
+
+    poly = PolynomialFeatures(degree=2)
+    X_poly = poly.fit_transform(X)
+
+    model = LinearRegression()
+    model.fit(X_poly, y)
+    y_pred = model.predict(X_poly)
+    r2 = r2_score(y, y_pred)
+
+    # Scatterplot with polynomial regression curve
+    fig, ax = plt.subplots(figsize=(8, 8))
+    sns.scatterplot(data=df_melted, x="tft_tug", y="Distance", hue="Condition",
+                    palette=["blue", "red", "green"], ax=ax)
+
+    # Plot polynomial curve
+    x_vals = np.linspace(X.min(), X.max(), 200).reshape(-1, 1)
+    x_vals_poly = poly.transform(x_vals)
+    y_vals = model.predict(x_vals_poly)
+    ax.plot(x_vals, y_vals, color='black', linestyle='--', label=f"Quadratic Fit: $R^2$ = {r2:.2f}")
+
+    # Formatting
+    ax.set_title(title)
+    ax.set_ylabel("Gait Impairment Score (GIS)")
+    ax.set_xlabel("TFT TUG (s)")
+    ax.grid(False)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.legend()
 
     plt.show()

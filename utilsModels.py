@@ -189,7 +189,7 @@ class Transformer_VariationalAutoEncoder(nn.Module):
         x = x.contiguous().view(x.shape[0], -1)
 
         mu, log_var = self.encoder(x)
-        if self.use_reparam:
+        if self.use_reparam and self.training:
             z = self.reparameterization(mu, log_var)
         else:
             z = mu
@@ -327,6 +327,30 @@ def plot_losses(training_loss, validation_loss, test_loss=None, title="Training 
 
     # Optionally save as a high-resolution figure
     # plt.savefig("loss_plot.png", dpi=300, bbox_inches="tight")
+
+# Define a function to plot recon, kl and gs loss from a loss_dict
+def plot_loss_dict(loss_dict, title="Losses Over Epochs"):
+    epochs = np.arange(1, len(loss_dict['recon_loss']) + 1)
+    sns.set_theme(style="whitegrid", context="talk")
+    plt.figure(figsize=(10, 6))
+
+    colors = ['#8c1c13', '#7c9eb2', '#735751']
+
+    sns.lineplot(x=epochs, y=loss_dict['recon_loss'], label="Reconstruction Loss", color=colors[0], linewidth=2)
+    sns.lineplot(x=epochs, y=loss_dict['kl_loss'], label="KL Divergence Loss", color=colors[1], linewidth=2)
+    sns.lineplot(x=epochs, y=loss_dict['gs_loss'], label="Gait Speed Loss", color=colors[2], linewidth=2)
+
+    plt.title(title, fontsize=16, weight="bold")
+    plt.xlabel("Epochs", fontsize=14)
+    plt.ylabel("Loss", fontsize=14)
+
+    plt.legend(title="Loss Type", fontsize=12, title_fontsize=12, loc="upper right")
+    plt.xticks(fontsize=12)
+    plt.yticks(fontsize=12)
+
+    # sns.despine(trim=True)
+    plt.tight_layout()
+    plt.show()
 
 
 class Z_to_Zprime(nn.Module):

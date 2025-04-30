@@ -38,7 +38,7 @@ def reconstruct_time_series(components, data_loader, all_joints, desired_joints)
 
 
     # Project data onto the top 15 eigenvectors
-    projected_data = torch.matmul(all_data, components)  # (15, N_strides)
+    projected_data = torch.matmul(all_data, components)  # Shape: (N_strides, 15)
 
     # Reconstruct the data
     reconstructed_data = torch.matmul(projected_data, components.T)

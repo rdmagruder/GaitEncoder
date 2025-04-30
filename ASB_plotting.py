@@ -58,7 +58,7 @@ def plot_combined_figure(df_melted, patient_dict, significant, distance_metric="
 
     # --- Right Plot: Correlation of UPDRS-III - Walking ---
     data = {
-        "Delta Distance to Healthy": [patient_dict[patient_id][0] for patient_id in patient_dict.keys()],
+        "Delta Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()],
         "Change in UPDRS-III - walking": [patient_dict[patient_id][2] for patient_id in patient_dict.keys()]
     }
     df_updrs = pd.DataFrame(data)
@@ -155,7 +155,7 @@ def plot_combined_figure_whole_body(df_melted, patient_dict, significant, gait_s
 
     # --- Right Plot: Correlation of UPDRS-III - Walking ---
     data = {
-        "Delta Distance to Healthy": [patient_dict[patient_id][0] for patient_id in patient_dict.keys()],
+        "Delta Distance to Healthy": [patient_dict[patient_id][0][0] for patient_id in patient_dict.keys()],
         "Change in UPDRS-III": [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
         "Delta Gait Speed": [gait_speed_dict[patient_id][0] - gait_speed_dict[patient_id][1] for patient_id in
                              patient_dict.keys()],
@@ -253,8 +253,8 @@ def plot_combined_figure_raw_UPDRS(df_melted, patient_dict, significant, distanc
 
     # Prepare data for correlation plots
     df_updrs = pd.DataFrame({
-        "OFF Distance to Healthy": [patient_dict[pid][0][0] for pid in patient_dict.keys()],
-        "ON Distance to Healthy": [patient_dict[pid][0][1] for pid in patient_dict.keys()],
+        "OFF Distance to Healthy": [patient_dict[pid][0][0][0] for pid in patient_dict.keys()],
+        "ON Distance to Healthy": [patient_dict[pid][0][0][1] for pid in patient_dict.keys()],
         "UPDRS-III - walking (OFF)": [patient_dict[pid][3] for pid in patient_dict.keys()],
         "UPDRS-III - walking (ON)": [patient_dict[pid][4] for pid in patient_dict.keys()],
     })
@@ -280,7 +280,7 @@ def plot_combined_figure_raw_UPDRS(df_melted, patient_dict, significant, distanc
     axes[1, 0].set_ylabel("Gait Impairment Score")
 
     df_updrs = pd.DataFrame({
-        "Distance to Healthy (Combined)": [patient_dict[pid][0][0] for pid in patient_dict.keys()] + [patient_dict[pid][0][1] for pid in patient_dict.keys()],
+        "Distance to Healthy (Combined)": [patient_dict[pid][0][0][0] for pid in patient_dict.keys()] + [patient_dict[pid][0][0][1] for pid in patient_dict.keys()],
         "UPDRS-III - walking (Combined)": [patient_dict[pid][3] for pid in patient_dict.keys()] + [patient_dict[pid][4] for pid in patient_dict.keys()],
     })
     # --- Third Row: Combined ---
@@ -344,8 +344,8 @@ def plot_separate_figures_raw_UPDRS(df_melted, patient_dict, significant, gait_s
     plt.show()
 
     df_updrs = pd.DataFrame({
-        "OFF Distance to Healthy": [patient_dict[pid][0][0] for pid in patient_dict.keys()],
-        "ON Distance to Healthy": [patient_dict[pid][0][1] for pid in patient_dict.keys()],
+        "OFF Distance to Healthy": [patient_dict[pid][0][0][0] for pid in patient_dict.keys()],
+        "ON Distance to Healthy": [patient_dict[pid][0][0][1] for pid in patient_dict.keys()],
         "UPDRS-III - walking (OFF)": [patient_dict[pid][3] for pid in patient_dict.keys()],
         "UPDRS-III - walking (ON)": [patient_dict[pid][4] for pid in patient_dict.keys()],
         "Gait Speed (OFF)": [gait_speed_dict[pid][0] for pid in patient_dict.keys()],
@@ -387,7 +387,7 @@ def plot_separate_figures_raw_UPDRS(df_melted, patient_dict, significant, gait_s
     plt.show()
 
     df_updrs_combined = pd.DataFrame({
-        "Distance to Healthy (Combined)": [patient_dict[pid][0][0] for pid in patient_dict.keys()] + [
+        "Distance to Healthy (Combined)": [patient_dict[pid][0][0][0] for pid in patient_dict.keys()] + [
             patient_dict[pid][0][1] for pid in patient_dict.keys()],
         "UPDRS-III - walking (Combined)": [patient_dict[pid][3] for pid in patient_dict.keys()] + [patient_dict[pid][4]
                                                                                                    for pid in
