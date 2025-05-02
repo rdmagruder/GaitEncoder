@@ -85,9 +85,25 @@ def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
                     avg_dict[patient_id]['parker_features'] = np.full(parker_features_df.shape[1] - 2, np.nan)
             return avg_dict
 
+        def add_10mwt_features(avg_dict):
+            # Get only the 10mwt columns (exclude 10mwrt, etc.)
+            feature_cols = [col for col in parker_features_df.columns if col.startswith('10mwt')]
+            for patient_id in avg_dict.keys():
+                rows = parker_features_df[parker_features_df['ID'] == patient_id]
+                if not rows.empty:
+                    feats = rows[feature_cols].mean(axis=0).values
+                    avg_dict[patient_id]['10mwt_features'] = feats
+                else:
+                    avg_dict[patient_id]['10mwt_features'] = np.full(len(feature_cols), np.nan)
+            return avg_dict
+
         healthy_avg = add_parker_features(healthy_avg)
         FSHD_avg = add_parker_features(FSHD_avg)
         DM_avg = add_parker_features(DM_avg)
+
+        healthy_avg = add_10mwt_features(healthy_avg)
+        FSHD_avg = add_10mwt_features(FSHD_avg)
+        DM_avg = add_10mwt_features(DM_avg)
 
     return healthy_avg, FSHD_avg, DM_avg
 

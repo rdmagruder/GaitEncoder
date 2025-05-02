@@ -1,5 +1,3 @@
-from tabnanny import verbose
-
 import torch
 import utilsModels as uModels
 import numpy as np
@@ -10,6 +8,7 @@ import umap.umap_ as umap
 import seaborn as sns
 from scipy.spatial.distance import mahalanobis
 import time
+import torch.nn.functional as F
 
 
 # Define training loop function
@@ -114,6 +113,128 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
     print(f"Training completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
 
     return train_losses, val_losses, loss_dict
+
+def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1):
+    for param in vae.parameters():
+        param.requires_grad = False
+
+    for name, param in vae.encoder.named_parameters():
+        if "fc_mu" in name or "fc_log_var" in name:
+            param.requires_grad = True
+
+    for i, layer in enumerate(vae.decoder.layers[:4]):
+        for param in layer.parameters():
+            param.requires_grad = True
+
+    trainable_params = list(classifier.parameters()) + [p for p in vae.parameters() if p.requires_grad]
+    optimizer = torch.optim.Adam(trainable_params, lr=1e-3, weight_decay=1e-6)
+
+
+    best_class_loss = float("inf")
+    epoch_saved = 0
+    train_losses, val_losses = [], []
+    recon_losses, kl_losses, gs_losses, class_losses = [], [], [], []
+    start_time = time.perf_counter()
+
+    class_mapping = {
+        '[\'healthy\']': 0,
+        '[\'FSHD\']': 1,
+        '[\'DM\']': 2
+    }
+
+    for epoch in range(num_epochs):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        vae.train()
+        classifier.train()
+        train_loss = 0
+
+        for batch in train_loader:
+            data, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
+            actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
+
+            # Extract class labels
+            class_labels = torch.tensor([
+                class_mapping.get(m['subjectTags'], -1) for m in metadata
+            ], dtype=torch.long).to(device)
+
+            # Skip samples not in mapping
+            if (class_labels == -1).any():
+                continue
+
+            optimizer.zero_grad()
+            x_recon, z, mu, log_var, pred_gait_speed = vae(data)
+            class_logits = classifier(mu)
+
+            # Classification loss
+            class_loss = F.cross_entropy(class_logits, class_labels) * delta
+
+            # VAE losses
+            vae_loss, _ = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
+
+            total_loss = vae_loss + class_loss
+            total_loss.backward()
+            optimizer.step()
+            train_loss += total_loss.item()
+
+        train_losses.append(train_loss / len(train_loader))
+
+        # ----- Validation -----
+        vae.eval()
+        classifier.eval()
+        val_class_loss = 0
+        recon_loss_total = 0
+        kl_loss_total = 0
+        gs_loss_total = 0
+
+        with torch.no_grad():
+            for batch in val_loader:
+                data, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
+                actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
+
+                class_labels = torch.tensor([
+                    class_mapping.get(m['subjectTags'], -1) for m in metadata
+                ], dtype=torch.long).to(device)
+
+                if (class_labels == -1).any():
+                    continue
+
+                x_recon, z, mu, log_var, pred_gait_speed = vae(data)
+                class_logits = classifier(mu)
+                class_loss = F.cross_entropy(class_logits, class_labels) * delta
+                val_class_loss += class_loss.item()
+
+                vae_loss, (recon_l, kl_l, gs_l) = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
+                recon_loss_total += recon_l.item()
+                kl_loss_total += kl_l.item()
+                gs_loss_total += gs_l.item()
+
+        val_losses.append(val_class_loss / len(val_loader))
+        recon_losses.append(recon_loss_total / len(val_loader))
+        kl_losses.append(kl_loss_total / len(val_loader))
+        gs_losses.append(gs_loss_total / len(val_loader))
+        class_losses.append(val_class_loss / len(val_loader))
+
+        if (epoch + 1) % 5 == 0:
+            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Class Val Loss: {val_losses[-1]:.4f}")
+
+        if val_class_loss < best_class_loss:
+            best_class_loss = val_class_loss
+            torch.save(vae.state_dict(), save_path)
+            epoch_saved = epoch + 1
+
+    loss_dict = {
+        'recon_loss': recon_losses,
+        'kl_loss': kl_losses,
+        'gs_loss': gs_losses,
+        'class_loss': class_losses
+    }
+
+    end_time = time.perf_counter()
+    print(f"Fine-tuning completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
+
+    return train_losses, val_losses, loss_dict
+
 
 
 def plot_timeseries_comparison(x, x_recon, x_val, x_val_recon, joint_names, xnum=None, title='Joint Angle Comparison', verbose=False):

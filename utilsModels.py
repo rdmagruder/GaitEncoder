@@ -4,7 +4,6 @@ import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
-from utilsUniversalDatasets import compute_normalization_from_dataloader, load_normalization_params, unnormalize_data
 
 
 class Encoder(nn.Module):
@@ -263,6 +262,47 @@ def loss_function(x_recon, x, mu, log_var, pred_gait_speed, gait_speed, mask, ca
     updated_cache = (recon_loss, kl_loss, gs_loss)
 
     return alpha*recon_loss + beta*kl_loss + gamma*gs_loss, updated_cache
+
+def loss_function_with_classification(x_recon, x, mu, log_var, pred_gait_speed, gait_speed, class_logits, true_labels, mask, cache=(1, 1, 1, 1, "MAE")):
+    """
+    Extended VAE loss function that includes classification loss.
+
+    Parameters:
+        x_recon: reconstructed input
+        x: original input
+        mu, log_var: latent variables
+        pred_gait_speed: gait speed prediction from mu
+        gait_speed: actual gait speed
+        class_logits: output of classifier from mu
+        true_labels: true class labels (LongTensor)
+        mask: input mask
+        cache: (alpha, beta, gamma, delta, loss_type)
+            alpha: weight for reconstruction loss
+            beta: weight for KL divergence
+            gamma: weight for gait speed loss
+            delta: weight for classification loss
+            loss_type: "MAE", "MSE", or "RMSE"
+
+    Returns:
+        total loss, (recon_loss, kl_loss, gs_loss, class_loss)
+    """
+    alpha, beta, gamma, delta, loss_type = cache
+
+    recon_loss = Recon_loss(x_recon, x, mask, loss_type=loss_type)
+    kl_loss = KL_divergence(mu, log_var)
+    gs_loss = GS_loss(pred_gait_speed, gait_speed)
+    class_loss = F.cross_entropy(class_logits, true_labels)
+
+    updated_cache = (recon_loss, kl_loss, gs_loss, class_loss)
+
+    total_loss = (
+        alpha * recon_loss +
+        beta * kl_loss +
+        gamma * gs_loss +
+        delta * class_loss
+    )
+
+    return total_loss, updated_cache
 
 def mask_joint_timeseries(x, num_masked):
     batch_size, time, features = x.shape

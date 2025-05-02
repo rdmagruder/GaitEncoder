@@ -88,7 +88,7 @@ def save_random_stride(model, dataloader, joints, savepath, savepath_recon, devi
     model.eval()
     with torch.no_grad():
         reconstructed_data, _, mu, _, _ = model(stride_data.unsqueeze(0).to(device))
-        reconstructed_data = reconstructed_data.view(-1, 24, 40)
+        reconstructed_data = reconstructed_data.view(-1, 24, 32)
         reconstructed_data = reconstructed_data.cpu().numpy().squeeze()
         stride_data = stride_data.cpu().numpy().squeeze()
 

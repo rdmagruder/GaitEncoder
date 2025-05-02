@@ -1,6 +1,6 @@
 # %% Imports
 
-from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_from_dataloader
+from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_with_subtalar_override, makeDataset_noWeighting
 import utilsModels as uModels
 import torch
 import utilsTraining as uTraining
@@ -30,29 +30,28 @@ batch_size = 64
 time_steps = 24
 all_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                  'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
-                 'subtalar_angle_ips', 'mtp_angle_ips', 'hip_flexion_contra', 'hip_adduction_contra',
+                 'subtalar_angle_ips', 'hip_flexion_contra', 'hip_adduction_contra',
                  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
-                 'mtp_angle_contra', 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
+                 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
                  'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
-                 'elbow_flex_contra', 'pro_sup_contra', 'xAnkle_ips', 'yAnkle_ips', 'zAnkle_ips', 'xAnkle_contra', 'yAnkle_contra',
-                 'zAnkle_contra']
+                 'elbow_flex_contra', 'pro_sup_contra']
 whole_body_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                  'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', #'subtalar_angle_ips',
                  'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', #'subtalar_angle_contra',
                  'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
                  'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
                  'elbow_flex_contra', 'pro_sup_contra'] # does not have subtalar and MTP
-whole_body_angles_with_feet = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips', 'mtp_angle_ips',
-                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra', 'mtp_angle_contra',
+whole_body_angles_with_subtalar = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips',
+                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
                  'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
                  'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
-                 'elbow_flex_contra', 'pro_sup_contra']
+                 'elbow_flex_contra', 'pro_sup_contra'] # should be the same as all_angles
 lower_body_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                     'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
                     'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra'] # does not have subtalar and MTP
 
-analysis_angles = whole_body_angles_with_feet
+analysis_angles = all_angles
 
 numJoints = len(all_angles)
 
@@ -88,8 +87,10 @@ PD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD"
 # Load datasets
 train_loader, val_loader = makeDataset(training_datasets, analysis_angles, batch_size=batch_size)
 train_loader_healthy, val_loader_healthy = makeDataset(healthy_datasets, analysis_angles, batch_size=batch_size)
+train_loader_healthy_noWeighting, val_loader_healthy_noWeighting = makeDataset_noWeighting(healthy_datasets, analysis_angles, batch_size=batch_size)
 train_loader_HOA, val_loader_HOA = makeDataset(HOA_datasets, analysis_angles, batch_size=batch_size)
 train_loader_OpenCap, val_loader_OpenCap = makeDataset(OpenCap_healthy_datasets, analysis_angles, batch_size=batch_size)
+train_loader_OpenCap_noWeighting, val_loader_OpenCap_noWeighting = makeDataset_noWeighting(OpenCap_healthy_datasets, analysis_angles, batch_size=batch_size)
 
 # Load datasets without splits
 loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
@@ -99,19 +100,19 @@ input_dim = numJoints * time_steps
 print()
 
 # %% Calcualte the normalization params using the healthy dataset
-mean, std = compute_normalization_from_dataloader(train_loader_healthy)
+mean, std = compute_normalization_with_subtalar_override(train_loader_healthy_noWeighting, train_loader_OpenCap_noWeighting, all_angles)
 mean = mean.to(device)
 # Ensure std is not zero
 std = std.to(device)
 std[std == 0] = 1e-6
 
 # %% Define the model
-hidden_layers = [512, 256, 128] # hidden layers for encoder and decoder
-z_dims = 20 # setting to 20 for RM ASB analysis
-dropout = 0.1
-joint_masks = 0
+hidden_layers = [256, 64] # hidden layers for encoder and decoder
+z_dims = 16 # setting to 20 for RM ASB analysis
+dropout = 0.2
+joint_masks = 1
 timepoint_masks = 0.1 # percentage of timepoints to mask
-alpha = 2 # weight for the reconstruction loss
+alpha = 8 # weight for the reconstruction loss
 beta = 1 # weight for the KL divergence
 gamma = 2 # weight for the gait speed loss
 loss_type = "MAE"
@@ -120,8 +121,8 @@ c_gs = 1
 use_regression = True
 use_reparameterization = True
 
-num_epochs = 1000
-learning_rate = 1e-5
+num_epochs = 250
+learning_rate = 1e-4
 weight_decay = 1e-6
 zTrans_epochs = 64
 
@@ -132,18 +133,19 @@ Transformer_dims = 40
 num_heads = 4
 Transformer_layers = 1
 
-savepath = "Trans_512128_4head_mu20_WB_ver3.pth"
+# savepath = "Trans_512128_4head_mu20_WB_ver3.pth"
 # savepath = "VAE_512256128_20_WB_ver2.pth"
-# savepath = "test.pth"
+# savepath = "VAE_withWeighting.pth"
+savepath = "VAE_wW_25664_mu16_WB_1KL.pth"
 
 normalization_params = (mean, std)
 
-# model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
-#                                        num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
-#                                        normalize=normalization_params).to(device)
-model = uModels.Transformer_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, Transformer_dims, num_heads, Transformer_layers, dropout=dropout,
-                                                    num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
-                                                    normalize=normalization_params).to(device)
+model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
+                                       num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
+                                       normalize=normalization_params).to(device)
+# model = uModels.Transformer_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, Transformer_dims, num_heads, Transformer_layers, dropout=dropout,
+#                                                     num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression,
+#                                                     normalize=normalization_params).to(device)
 optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
 
@@ -200,6 +202,13 @@ randomStridePath_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride_recon.m
 
 filter_stride = False
 
+# Load in Meyns_healthy dataset
+# train_loader_healthy_meyns, val_loader_healthy_meyns = makeDataset([r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy"], analysis_angles)
+# Load in Nui elderly dataset
+# train_loader_elderly, val_loader_elderly = makeDataset([r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_elderly"], analysis_angles)
+# Load in GaitRetraining_KOA dataset
+# train_loader_gait_retraining, val_loader_gait_retraining = makeDataset([r"C:\Users\MoBL2\DATA\CleanedStrides\GaitRetraining_KOA"], analysis_angles)
+
 mu = save_random_stride(model, loader_NM, all_angles[:-6], randomStridePath, randomStridePath_recon, device, from_all_batches=True, filter=filter_stride)
 # barplot of mu
 
@@ -225,16 +234,24 @@ plt.show()
 # train_mu_all, train_labels_all, val_mu_all, val_labels_all = uTraining.plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True)
 #
 #
-# # # %% UMAP Visualization
-# # uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
-# uTraining.plot_latent_space_all_disorders(model, train_loader, device)
-# uTraining.plot_latent_space_all_disorders(model, val_loader, device)
+# # %% UMAP Visualization
+# uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
+training_mus, training_labels = uTraining.plot_latent_space_all_disorders(model, train_loader, device)
+uTraining.plot_latent_space_all_disorders(model, val_loader, device)
+
+# Save the mus and labels to a csv file
+import pandas as pd
+df = pd.DataFrame(training_mus)
+df['labels'] = training_labels
+df.to_csv(r"C:\Users\MoBL2\DATA\VAE_Strides\latent_space_training.csv", index=False)
+
+
 # #
 # # uTraining.plot_latent_space_all_disorders(model, train_loader, device)
 # # uTraining.plot_latent_space_all_disorders(model, val_loader, device)
 
 # %% Get all healthy mu
-train_mu_healthy, train_labels_healthy, val_mu_healthy, val_labels_healthy = uTraining.plot_linear_fit(model, train_loader_healthy, val_loader_healthy, device)
+train_mu_healthy, train_labels_healthy, val_mu_healthy, val_labels_healthy = uTraining.plot_linear_fit(model, train_loader_healthy_noWeighting, val_loader_healthy_noWeighting, device)
 
 # get the average and std of mu
 ave_mu = np.mean(train_mu_healthy, axis=0)
@@ -383,7 +400,7 @@ uSurgery.save_random_post_stride(surgical_effect, surgical_train_avg_pre, surgic
 
 # %% compute on/off distance
 parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
-healthy_mu_values = uTraining.healthy_mu_values(model, train_loader, device)
+healthy_mu_values = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
 prepost_mu_values = uPD.get_prepost_mu_values(model, loader_parkinson, device)
 distances, delta_distances = uPD.calculate_distance_to_healthy(healthy_mu_values, prepost_mu_values)
 
@@ -425,7 +442,7 @@ uPD.leave_one_out_predict_change(prepost_mu_values, PD_dict_seperate)
 # Load the datasets
 NM_file_path = r"C:\Users\MoBL2\DATA\AddBiomechanics\ScottNM\Metadata.csv"
 NM_features_path = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv"
-healthy_mu, FSHD_mu, DM_mu = uNM.get_NM_mu_values(model, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
+healthy_mu, FSHD_mu, DM_mu = uNM.get_NM_mu_values(model, loader_NM, val_loader_OpenCap_noWeighting, device, add_meta=NM_features_path)
 
 # Get the average and std of mu
 healthy_mu_list = [v['mu'] for v in healthy_mu.values()]
@@ -439,7 +456,7 @@ DM_mu_avg = np.mean(DM_mu_list, axis=0)
 DM_mu_std = np.std(DM_mu_list, axis=0)
 
 # Get general healthy mu
-ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy, device)
+ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
 
 # Get the average and std of mu
 ALL_healthy_mu_avg = np.mean(ALL_healthy_mu, axis=0)
@@ -520,6 +537,41 @@ uNM.plot_TFT_vs_distances_nonLinear(healthy_distance, FSHD_distance, DM_distance
 print()
 print()
 
+# %% Fine tuning the VAE for neuromuscular datasets
+# Load the datasets
+NM_and_opencap_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy",
+]
+train_loader_fine_tune, val_loader_fine_tune = makeDataset(NM_and_opencap_datasets, analysis_angles, batch_size=batch_size)
+
+# define a linear layer classifier of mu to 3 classes
+import torch.nn as nn
+import copy
+class LinearClassifier(nn.Module):
+    def __init__(self, input_dim, output_dim):
+        super(LinearClassifier, self).__init__()
+        self.fc = nn.Linear(input_dim, output_dim)
+
+    def forward(self, x):
+        return self.fc(x)
+
+# Define the model
+classifier = LinearClassifier(z_dims, 3).to(device)
+delta = 1
+
+model_FT = copy.deepcopy(model)
+model_FT.load_state_dict(torch.load(savepath, weights_only=True))
+# define savepath as the old savepath with _fine_tune added before the .pth
+savepath_FT = savepath.replace(".pth", "_fine_tune.pth")
+uTraining.fine_tune_vae_save_best(model_FT, classifier, train_loader_fine_tune, val_loader_fine_tune, device, numJoints, time_steps, zTrans_epochs, scale_cache, savepath_FT, delta)
+# load the fine-tuned model
+model_FT.load_state_dict(torch.load(savepath_FT, weights_only=True))
+model_FT.eval()
+
+# %% Plot the Latent space of the model
+uTraining.plot_latent_space_all_disorders(model, val_loader_fine_tune, device)
+uTraining.plot_latent_space_all_disorders(model_FT, val_loader_fine_tune, device)
 
 
 # %% SVM Classifying of NM
@@ -788,7 +840,274 @@ print("Healthy vs NM: mu")
 print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
 
 
-# # %% using parkers features
+
+# %% SVM Classifying of NM with the fine-tuned model
+healthy_mu, FSHD_mu, DM_mu = uNM.get_NM_mu_values(model_FT, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
+print("Classifying NM disorders using SVM")
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'FSHD', 'DM'],
+            yticklabels=['Healthy', 'FSHD', 'DM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu fine tuned')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs FSHD vs DM: mu fine tuned")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD', 'DM']))
+
+# SVM Classifying of FSHD vs DM
+X = []
+y = []
+
+label_map = {'FSHD': 0, 'DM': 1}
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['FSHD', 'DM'],
+            yticklabels=['FSHD', 'DM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu fine tuned')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("FSHD vs DM: mu fine tuned")
+print(classification_report(all_y_true, all_y_pred, target_names=['FSHD', 'DM']))
+
+# SVM Classifying of Healthy vs DM
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'DM': 1}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'DM'],
+            yticklabels=['Healthy', 'DM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu fine tuned')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs DM: mu fine tuned")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'DM']))
+
+
+# SVM Classifying of Healthy vs DM
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'FSHD': 1}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'FSHD'],
+            yticklabels=['Healthy', 'FSHD'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu fine tuned')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs FSHD: mu fine tuned")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD']))
+
+# SVM Classifying of unimpaired vs NM
+X = []
+y = []
+
+label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 1}
+
+for mu in healthy_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['Healthy'])
+
+for mu in FSHD_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['FSHD'])
+
+for mu in DM_mu.values():
+    X.append(mu['mu'])
+    y.append(label_map['DM'])
+
+X = np.array(X)
+y = np.array(y)
+
+# 5-fold stratified cross-validation
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+all_y_true = []
+all_y_pred = []
+
+for train_index, test_index in skf.split(X, y):
+    X_train, X_test = X[train_index], X[test_index]
+    y_train, y_test = y[train_index], y[test_index]
+
+    clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+
+    all_y_true.extend(y_test)
+    all_y_pred.extend(y_pred)
+
+# Compute and plot overall confusion matrix
+cm = confusion_matrix(all_y_true, all_y_pred)
+
+plt.figure(figsize=(6, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['Healthy', 'NM'],
+            yticklabels=['Healthy', 'NM'])
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('5-Fold Cross-Validated Confusion Matrix: mu fine tuned')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
+
+# Optional: print classification report
+print("Healthy vs NM: mu fine tuned")
+print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
+
+# %% using parkers features
 # print("Classifying NM disorders using SVM")
 # X = []
 # y = []
@@ -1051,6 +1370,272 @@ print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM
 #
 # # Optional: print classification report
 # print("Healthy vs NM: parker_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
+#
+#
+# # %% using 10mwt features
+# print("Classifying NM disorders using SVM")
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'FSHD', 'DM'],
+#             yticklabels=['Healthy', 'FSHD', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: 10mwt_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs FSHD vs DM: 10mwt_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD', 'DM']))
+#
+# # SVM Classifying of FSHD vs DM
+# X = []
+# y = []
+#
+# label_map = {'FSHD': 0, 'DM': 1}
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['FSHD', 'DM'],
+#             yticklabels=['FSHD', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: 10mwt_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("FSHD vs DM: 10mwt_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['FSHD', 'DM']))
+#
+# # SVM Classifying of Healthy vs DM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'DM': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'DM'],
+#             yticklabels=['Healthy', 'DM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: 10mwt_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs DM: 10mwt_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'DM']))
+#
+#
+# # SVM Classifying of Healthy vs DM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['FSHD'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'FSHD'],
+#             yticklabels=['Healthy', 'FSHD'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: 10mwt_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs FSHD: 10mwt_features")
+# print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'FSHD']))
+#
+# # SVM Classifying of unimpaired vs NM
+# X = []
+# y = []
+#
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 1}
+#
+# for mu in healthy_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['Healthy'])
+#
+# for mu in FSHD_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['FSHD'])
+#
+# for mu in DM_mu.values():
+#     X.append(mu['10mwt_features'])
+#     y.append(label_map['DM'])
+#
+# X = np.array(X)
+# y = np.array(y)
+#
+# # 5-fold stratified cross-validation
+# skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+# all_y_true = []
+# all_y_pred = []
+#
+# for train_index, test_index in skf.split(X, y):
+#     X_train, X_test = X[train_index], X[test_index]
+#     y_train, y_test = y[train_index], y[test_index]
+#
+#     clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')  # You can tune these
+#     clf.fit(X_train, y_train)
+#     y_pred = clf.predict(X_test)
+#
+#     all_y_true.extend(y_test)
+#     all_y_pred.extend(y_pred)
+#
+# # Compute and plot overall confusion matrix
+# cm = confusion_matrix(all_y_true, all_y_pred)
+#
+# plt.figure(figsize=(6, 5))
+# sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+#             xticklabels=['Healthy', 'NM'],
+#             yticklabels=['Healthy', 'NM'])
+# plt.xlabel('Predicted')
+# plt.ylabel('True')
+# plt.title('5-Fold Cross-Validated Confusion Matrix: 10mwt_features')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Optional: print classification report
+# print("Healthy vs NM: 10mwt_features")
 # print(classification_report(all_y_true, all_y_pred, target_names=['Healthy', 'NM']))
 
 
