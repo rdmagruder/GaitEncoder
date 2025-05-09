@@ -9,6 +9,7 @@ import seaborn as sns
 from scipy.spatial.distance import mahalanobis
 import time
 import torch.nn.functional as F
+import gc
 
 
 # Define training loop function
@@ -59,8 +60,6 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
     recon_losses, kl_losses, gs_losses = [], [], []
     start_time = time.perf_counter()
     for epoch in range(num_epochs):
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
         vae.train()
         train_loss = 0
         for batch in train_loader:
@@ -101,6 +100,13 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
             best_model = vae.state_dict()
             torch.save(best_model, save_path)
             epoch_saved = epoch + 1
+        # if it has been >30 epochs since the last best model was saved, break
+        if epoch - epoch_saved > 30:
+            print("No improvement in validation loss for 30 epochs. Stopping training.")
+            break
+
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # save recon, kl and gs losses in loss_cache
     loss_dict = {
@@ -130,21 +136,21 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
     optimizer = torch.optim.Adam(trainable_params, lr=1e-3, weight_decay=1e-6)
 
 
-    best_class_loss = float("inf")
+    best_val_loss = np.inf
     epoch_saved = 0
     train_losses, val_losses = [], []
     recon_losses, kl_losses, gs_losses, class_losses = [], [], [], []
     start_time = time.perf_counter()
 
     class_mapping = {
-        '[\'healthy\']': 0,
-        '[\'FSHD\']': 1,
-        '[\'DM\']': 2
+        # '[\'healthy\']': 0,
+        # '[\'FSHD\']': 1,
+        # '[\'DM\']': 2
+        '[\'FSHD\']': 0,
+        '[\'DM\']': 1
     }
 
     for epoch in range(num_epochs):
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
         vae.train()
         classifier.train()
         train_loss = 0
@@ -182,6 +188,7 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
         # ----- Validation -----
         vae.eval()
         classifier.eval()
+        val_loss = 0
         val_class_loss = 0
         recon_loss_total = 0
         kl_loss_total = 0
@@ -205,23 +212,34 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
                 val_class_loss += class_loss.item()
 
                 vae_loss, (recon_l, kl_l, gs_l) = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
+                total_loss = vae_loss + class_loss
                 recon_loss_total += recon_l.item()
                 kl_loss_total += kl_l.item()
                 gs_loss_total += gs_l.item()
+                val_loss += total_loss.item()
 
-        val_losses.append(val_class_loss / len(val_loader))
+        val_losses.append(val_loss / len(val_loader))
         recon_losses.append(recon_loss_total / len(val_loader))
         kl_losses.append(kl_loss_total / len(val_loader))
         gs_losses.append(gs_loss_total / len(val_loader))
         class_losses.append(val_class_loss / len(val_loader))
 
         if (epoch + 1) % 5 == 0:
-            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Class Val Loss: {val_losses[-1]:.4f}")
+            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Class Val Loss: {class_losses[-1]:.4f}")
 
-        if val_class_loss < best_class_loss:
-            best_class_loss = val_class_loss
-            torch.save(vae.state_dict(), save_path)
+        if val_losses[-1] < best_val_loss:
+            best_val_loss = val_losses[-1]
+            best_model = vae.state_dict()
+            torch.save(best_model, save_path)
             epoch_saved = epoch + 1
+            print(f"Best model saved at epoch {epoch_saved}")
+
+        # if it has been >30 epochs since the last best model was saved, break
+        if epoch - epoch_saved > 30:
+            print("No improvement in validation loss for 30 epochs. Stopping training.")
+            break
+        gc.collect()
+        torch.cuda.empty_cache()
 
     loss_dict = {
         'recon_loss': recon_losses,
@@ -554,10 +572,10 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
         train_mu_all = np.concatenate(train_mu_all, axis=0)
 
         # Plot scatterplot with linear fit
-        # fig, fit_params, r_squared = scatterplot_with_linear_fit(
-        #     train_pred_gs_all, train_actual_gs_all, train_labels_all
-        # )
-        # plt.show()
+        fig, fit_params, r_squared = scatterplot_with_linear_fit(
+            train_pred_gs_all, train_actual_gs_all, train_labels_all
+        )
+        plt.show()
 
     with torch.no_grad():
         val_pred_gs_all = []
@@ -600,10 +618,10 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
         val_mu_all = np.concatenate(val_mu_all, axis=0)
 
         # Plot scatterplot with linear fit using train fit_params
-        # fig, _, _ = scatterplot_with_linear_fit(
-        #     val_pred_gs_all, val_actual_gs_all, val_labels_all, fit_params=fit_params
-        # )
-        # plt.show()
+        fig, _, _ = scatterplot_with_linear_fit(
+            val_pred_gs_all, val_actual_gs_all, val_labels_all, fit_params=fit_params
+        )
+        plt.show()
 
     return train_mu_all, train_labels_all, val_mu_all, val_labels_all
 
@@ -768,6 +786,24 @@ def healthy_mu_values(vae, data_loader, device):
 
     return np.array(healthy_mu_values)
 
+def stroke_mu_values(vae, data_loader, device):
+    vae.eval()
+    stroke_mu_values = []
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features)
+
+        for i in range(len(metadata)):
+            if metadata[i]['subjectTags'] == '[\'Stroke\']':
+                stroke_mu_values.append({'mu': mu[i].cpu().numpy()})
+
+    return stroke_mu_values
+
+
 # Get average svd values for a healthy control group
 def healthy_svd_values(components, data_loader, all_joints, desired_joints):
     joint_indices = [all_joints.index(joint) for joint in desired_joints]
@@ -800,6 +836,27 @@ def get_mahalanobis_distance(patient_mu_value, healthy_mu_values):
     inv_cov = np.linalg.pinv(cov_matrix)
 
     return mahalanobis(patient_mu_value.flatten(), healthy_mu_mean.flatten(), inv_cov)
+
+def get_normalized_mahalanobis_distance(patient_mu_value, healthy_mu_values):
+    """
+    Computes the normalized Mahalanobis distance between a sample and the healthy distribution.
+    The normalization is done by squaring the Mahalanobis distance and dividing by latent dimension size,
+    so the expected value is ~1 if the sample is from the same distribution.
+    """
+    # Compute the mean and covariance of the healthy mu values
+    healthy_mu_mean = np.mean(healthy_mu_values, axis=0)
+    cov_matrix = np.cov(healthy_mu_values, rowvar=False)
+
+    # Invert the covariance matrix (pseudoinverse handles singularity)
+    inv_cov = np.linalg.pinv(cov_matrix)
+
+    # Raw Mahalanobis distance
+    d = mahalanobis(patient_mu_value.flatten(), healthy_mu_mean.flatten(), inv_cov)
+
+    # Normalize: square and divide by dimensionality
+    normalized_distance = (d ** 2) / healthy_mu_values.shape[1]
+
+    return normalized_distance
 
 
 # Define function to print MAE of specific joint reconstructions

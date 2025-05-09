@@ -8,8 +8,10 @@ import torch
 import numpy as np
 import torch.nn.functional as F
 from sklearn.linear_model import LinearRegression
-from sklearn.metrics import r2_score
+from sklearn.metrics import r2_score, confusion_matrix, classification_report
 from sklearn.preprocessing import PolynomialFeatures
+from sklearn.model_selection import StratifiedKFold
+from sklearn.svm import SVC
 
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
     vae.eval()
@@ -168,7 +170,8 @@ def calculate_distance_to_healthy(healthy_mu, mu_dict):
         gait_speed = values["gait_speed"]  # Extract the gait speed
         distance_to_healthy[patient_id] = {
             # "distance": np.linalg.norm(mu - healthy_mu),
-            "distance": uTraining.get_mahalanobis_distance(mu, healthy_mu),
+            # "distance": uTraining.get_mahalanobis_distance(mu, healthy_mu),
+            "distance": uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu),
             "avg_gait_speed": gait_speed
         }
     return distance_to_healthy
@@ -369,3 +372,66 @@ def plot_TFT_vs_distances_nonLinear(healthy_dict, FSHD_dict, DM_dict, path_to_me
     ax.legend()
 
     plt.show()
+
+def run_feature_svm_cv(healthy_dict, FSHD_dict, DM_dict, feature_key, label_map, class_names, plot_title=None):
+    """
+    Perform 5-fold cross-validation using SVM on the given feature key (e.g., 'mu', 'parker_features', '10mwt_features').
+
+    Args:
+        healthy_dict (dict): Dictionary of healthy subjects with feature_key inside each.
+        FSHD_dict (dict): Dictionary of FSHD subjects.
+        DM_dict (dict): Dictionary of DM subjects.
+        feature_key (str): Key inside each subject dict to extract features from.
+        label_map (dict): Mapping from label names to integers.
+        class_names (list): List of class names in correct order.
+        plot_title (str): Optional plot title for confusion matrix.
+
+    Returns:
+        tuple: (accuracy, weighted_f1_score)
+    """
+    X, y = [], []
+
+    # Collect features and labels
+    for subj_dict, label_str in zip([healthy_dict, FSHD_dict, DM_dict], ['Healthy', 'FSHD', 'DM']):
+        for sample in subj_dict.values():
+            X.append(sample[feature_key])
+            y.append(label_map[label_str])
+
+    X = np.array(X)
+    y = np.array(y)
+
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    all_y_true, all_y_pred = [], []
+
+    for train_index, test_index in skf.split(X, y):
+        X_train, X_test = X[train_index], X[test_index]
+        y_train, y_test = y[train_index], y[test_index]
+
+        clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
+        clf.fit(X_train, y_train)
+        y_pred = clf.predict(X_test)
+
+        all_y_true.extend(y_test)
+        all_y_pred.extend(y_pred)
+
+    # Plot confusion matrix
+    cm = confusion_matrix(all_y_true, all_y_pred)
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=class_names, yticklabels=class_names)
+    plt.xlabel('Predicted')
+    plt.ylabel('True')
+    plt.title(plot_title or f'5-Fold CV Confusion Matrix: {feature_key}')
+    sns.despine(trim=True)
+    plt.tight_layout()
+    plt.show()
+
+    # Classification report
+    report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
+    acc = report['accuracy']
+    f1_weighted = report['weighted avg']['f1-score']
+
+    print(f"\n{plot_title or feature_key} Classification Report:")
+    print(classification_report(all_y_true, all_y_pred, target_names=class_names))
+
+    return acc, f1_weighted

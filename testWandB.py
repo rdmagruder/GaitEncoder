@@ -44,7 +44,7 @@ lower_body_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx
                     'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
                     'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra'] # does not have subtalar and MTP
 
-analysis_angles = whole_body_angles_with_subtalar
+analysis_angles = all_angles
 
 numJoints = len(all_angles)
 
@@ -61,33 +61,48 @@ training_datasets = [
     r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_elderly",
     r"C:\Users\MoBL2\DATA\CleanedStrides\GaitRetraining_KOA"
 ]
+training_datasets_withoutOpenCap = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_HOA",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_stroke",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_CP",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_elderly",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\GaitRetraining_KOA"
+]
 healthy_datasets = [
     r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
     r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
     r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
     r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy"
 ]
-HOA_datasets = [
-    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_HOA"
+healthy_datasets_withoutOpenCap = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
 ]
+# HOA_datasets = [
+#     r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_HOA"
+# ]
 OpenCap_healthy_datasets = [
     r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy"
 ]
-# Datasets without training splits
-NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
-PD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD"
+# # Datasets without training splits
+# NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
+# PD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD"
 
 # Load datasets
 train_loader, val_loader = makeDataset(training_datasets, analysis_angles, batch_size=batch_size)
-train_loader_healthy, val_loader_healthy = makeDataset(healthy_datasets, analysis_angles, batch_size=batch_size)
+train_loader_noOpenCap, val_loader_noOpenCap = makeDataset(training_datasets_withoutOpenCap, analysis_angles, batch_size=batch_size)
+train_loader_noWeighting, val_loader_noWeighting = makeDataset_noWeighting(training_datasets, analysis_angles, batch_size=batch_size)
 train_loader_healthy_noWeighting, val_loader_healthy_noWeighting = makeDataset_noWeighting(healthy_datasets, analysis_angles, batch_size=batch_size)
-train_loader_HOA, val_loader_HOA = makeDataset(HOA_datasets, analysis_angles, batch_size=batch_size)
-train_loader_OpenCap, val_loader_OpenCap = makeDataset(OpenCap_healthy_datasets, analysis_angles, batch_size=batch_size)
+train_loader_healthy_noOpenCap, val_loader_healthy_noOpenCap = makeDataset(healthy_datasets_withoutOpenCap, analysis_angles, batch_size=batch_size)
 train_loader_OpenCap_noWeighting, val_loader_OpenCap_noWeighting = makeDataset_noWeighting(OpenCap_healthy_datasets, analysis_angles, batch_size=batch_size)
 
-# Load datasets without splits
-loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
-loader_parkinson = makeDataset_no_split(PD_dataset, analysis_angles)
+# # Load datasets without splits
+# loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
+# loader_parkinson = makeDataset_no_split(PD_dataset, analysis_angles)
 
 input_dim = numJoints * time_steps
 print()
@@ -105,30 +120,31 @@ import wandb
 wandb.login()
 
 # %% Set up the sweep
+# Wide Sweep
 sweep_config = {
     'method': 'random',
     'metric': {
-        'name': 'val_MAE_healthy',
+        'name': 'val_MAE',
         'goal': 'minimize'
     },
 
     'parameters': {
         'hidden_layers': {
-            'values': [[512, 256, 128], [256, 128, 64], [512, 128]]
+            'values': [[512, 256, 128], [256, 128], [256, 64], [512, 128, 64]]
         },
         'z_dims': {'value': 20},
 
-        'dropout': {'values': [0, .1, .2, .3, .4]},
-        'joint_masks': {'values': [0, 1, 2, 3, 4, 8]},
-        'timepoint_masks': {'values': [0, .1, .2, .3]},
+        'dropout': {'values': [0, .1, .2, .3]},
+        'joint_masks': {'values': [0, 1, 2, 4, 8]},
+        'timepoint_masks': {'values': [0, .1, .2, .4]},
 
-        'alpha': {'values': [1, 2, 4, 8]}, # Weight for reconstruction loss
-        'beta': {'values': [1, 2, 4, 8]}, # Weight for KL divergence
-        'gamma': {'values': [1, 2, 4, 8]}, # Weight for gait speed loss
-        'use_regression': {'value': True},
+        'alpha': {'values': [2, 4, 8]}, # Weight for reconstruction loss
+        'beta': {'value': 1}, # Weight for KL divergence
+        'gamma': {'values': [1, 2, 4]}, # Weight for gait speed loss
+        'use_regression': {'value': False},
 
-        'num_epochs': {'value': 250},
-        'learning_rate': {'values': [1e-2, 1e-3, 1e-4, 1e-5]},
+        'num_epochs': {'value': 400},
+        'learning_rate': {'values': [1e-3, 5e-4, 1e-4, 5e-5, 1e-5, 5e-6]},
         'weight_decay': {'value': 1e-6},
         'use_reparameterization': {'value': True},
 
@@ -138,6 +154,40 @@ sweep_config = {
     }
 }
 
+# Fine Grained Sweep
+# sweep_config = {
+#     'method': 'grid',
+#     'metric': {
+#         'name': 'stroke_distance', # 'val_MAE_healthy',
+#         'goal': 'maximize' # 'minimize'
+#     },
+#
+#     'parameters': {
+#         'hidden_layers': {
+#             'value': [512, 256, 128]
+#         },
+#         'z_dims': {'value': 16},
+#
+#         'dropout': {'value': .1},
+#         'joint_masks': {'values': [0, 1]},
+#         'timepoint_masks': {'values': [0, .1, .2]},
+#
+#         'alpha': {'value': 4}, # Weight for reconstruction loss
+#         'beta': {'value': 1}, # Weight for KL divergence
+#         'gamma': {'value': 2}, # Weight for gait speed loss
+#         'use_regression': {'value': True},
+#
+#         'num_epochs': {'value': 250},
+#         # close around 1e-4
+#         'learning_rate': {'values': [7.5e-4, 5e-4, 2.5e-4, 1e-4, 7.5e-5]},
+#         'weight_decay': {'value': 1e-6},
+#         'use_reparameterization': {'value': True},
+#
+#         # 'transformer_dims': {'value': 40},
+#         # 'transformer_heads': {'value': 4},
+#         # 'transformer_layers': {'values': [1, 2]},
+#     }
+# }
 sweep_id = wandb.sweep(sweep_config, project='gait-variational-autoencoder')
 
 # %% Define the sweep function
@@ -179,39 +229,43 @@ def sweep():
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     # Train the model
-    train_loss, val_loss, loss_dict = uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
+    train_loss, val_loss, loss_dict = uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader_noOpenCap, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
 
-    model.load_state_dict(torch.load(savepath))
+    model.load_state_dict(torch.load(savepath, weights_only=True))
 
     # Analyse Reconstructions
     # uTraining.plot_reconstruction(model, train_loader, val_loader, device, analysis_angles, 16)
-    # print()
-    # print("All subjects Reconstruction MAE")
-    # train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, all_angles, analysis_angles)
+    print()
+    print("All subjects Reconstruction MAE")
+    train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader_noWeighting, val_loader_noOpenCap, device, all_angles, analysis_angles)
     print()
     print("Healthy subjects Reconstruction MAE")
-    train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy_noWeighting, val_loader_healthy_noWeighting, device, all_angles, analysis_angles)
+    train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy_noWeighting, val_loader_healthy_noOpenCap, device, all_angles, analysis_angles)
     print()
-    print("Parkinson's subjects Reconstruction MAE")
-    train_MAE_parkinson, val_MAE_parkinson = uTraining.print_joint_reconstruction_mae_list(model, loader_parkinson, loader_parkinson, device, all_angles, analysis_angles)
-    print()
-    print("OpenCap subjects Reconstruction MAE")
-    train_MAE_opencap, val_MAE_opencap = uTraining.print_joint_reconstruction_mae_list(model, train_loader_OpenCap, val_loader_OpenCap, device, all_angles, analysis_angles)
-    print()
-    print("NM subjects Reconstruction MAE")
-    train_MAE_NM, val_MAE_NM = uTraining.print_joint_reconstruction_mae_list(model, loader_NM, loader_NM, device, all_angles, analysis_angles)
-    print()
+
+    healthy_mus = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
+    stroke_mus = uTraining.stroke_mu_values(model, val_loader_noOpenCap, device)
+    # normalized mahalanobis distance
+    for mu in stroke_mus:  # stoke_mus is an array
+        mu['distance'] = uTraining.get_normalized_mahalanobis_distance(mu['mu'], healthy_mus)
+    # print the average distance
+    ave_stroke_distance = np.mean([mu['distance'] for mu in stroke_mus])
+    std_stroke_distance = np.std([mu['distance'] for mu in stroke_mus])
+    print(f"Average distance: {ave_stroke_distance:.2f} ± {std_stroke_distance:.2f}")
 
     # Log the results
     wandb.log({
-        # 'train_MAE': train_MAE,
-        # 'val_MAE': val_MAE,
+        'train_MAE': train_MAE,
+        'val_MAE': val_MAE,
         'train_MAE_healthy': train_MAE_healthy,
         'val_MAE_healthy': val_MAE_healthy,
-        'MAE_parkinson': train_MAE_parkinson,
-        'MAE_NM': train_MAE_NM,
+        'stroke_distance': ave_stroke_distance,
 
     })
+
+    # Clean up
+    torch.cuda.empty_cache()
+
 
 # %% Run the sweep
 wandb.agent(sweep_id, function=sweep, count=64)

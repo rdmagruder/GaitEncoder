@@ -8,6 +8,7 @@ from collections import defaultdict
 from scipy.stats import zscore
 import matplotlib.pyplot as plt
 import torch
+from typing import List
 
 class CustomDataset(Dataset):
     """
@@ -453,3 +454,45 @@ def save_normalization_params(mean, std, filepath):
 def load_normalization_params(filepath):
     params = torch.load(filepath)
     return params['mean'], params['std']
+
+def makeDatasetSubset(dataset_paths: List[str], joint_names: List[str],
+                      patient_ids_subset: List[str], batch_size: int = 64):
+    """
+    Create DataLoaders for a subset of patients across specified dataset paths.
+
+    Args:
+        dataset_paths (list of str): List of directories containing subject folders.
+        joint_names (list of str): Joint angle names to retain.
+        patient_ids_subset (list of str): List of patient IDs to include.
+        batch_size (int): Batch size for the DataLoaders.
+
+    Returns:
+        train_loader, val_loader: Both using only the specified patient subset.
+    """
+    all_features = []
+    all_metadata = []
+    all_masks = []
+
+    for dataset_path in dataset_paths:
+        # Load all patients in the dataset
+        print(f"Loading dataset from {dataset_path}...")
+        patient_data = load_dataset(dataset_path, joint_names)
+
+        # Filter to only those in the current fold
+        for pid in patient_ids_subset:
+            if pid not in patient_data:
+                continue  # Some patients may not exist in every dataset
+
+            patient = patient_data[pid]
+            all_features.append(patient["features"])
+            all_metadata.append(patient["metadata"])
+            all_masks.append(patient["mask"])
+
+    if not all_metadata:
+        raise ValueError("No matching patient data found in dataset paths.")
+
+    full_metadata = pd.concat(all_metadata, ignore_index=True)
+    full_data = (all_features, full_metadata, all_masks)
+
+    # For fine-tuning, train and val can be the same unless using LOSO or internal splits
+    return create_dataloaders(full_data, full_data, batch_size=batch_size)
