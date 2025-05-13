@@ -676,10 +676,10 @@ def leave_one_out_linear_regression_and_plot(mu_dict, data_dict, title="LOSO Lin
 
     # Prepare UPDRS categories and associated indices in your data_dict
     updrs_categories = {
-        "UPDRS-II": [5, 6],
-        "UPDRS-III": [7, 8],
-        "UPDRS-II - walking": [1, 2],
-        "UPDRS-III - walking": [3, 4]
+        "UPDRS-II": [5, 6], # UPDRS-II OFF and ON
+        "UPDRS-III": [7, 8], # UPDRS-III OFF and ON
+        "UPDRS-II - walking": [1, 2], # UPDRS-II walking OFF and ON
+        "UPDRS-III - walking": [3, 4] # UPDRS-III walking OFF and ON
     }
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 12))
@@ -735,12 +735,13 @@ def leave_one_out_predict_change(mu_dict, data_dict, title="Predicting Change in
     excluded_ids = {'SUB04', 'SUB23', 'SUB25', 'SUB26'}
     patient_ids = np.array([pid for pid in patient_ids if pid not in excluded_ids])
 
-    # Prepare mu and UPDRS separately for PRE and POST
-    mu_pre = np.array([mu_dict[pid][0] for pid in patient_ids])  # (N_patients, 20)
-    mu_post = np.array([mu_dict[pid][1] for pid in patient_ids]) # (N_patients, 20)
+    # Prepare latent deltas
+    mu_pre = np.array([mu_dict[pid][0] for pid in patient_ids])
+    mu_post = np.array([mu_dict[pid][1] for pid in patient_ids])
+    delta_mu = mu_pre - mu_post
 
     updrs_categories = {
-        "UPDRS-II": [5, 6],
+        "UPDRS-II": [5, 6],  # OFF, ON
         "UPDRS-III": [7, 8],
         "UPDRS-II - walking": [1, 2],
         "UPDRS-III - walking": [3, 4]
@@ -749,48 +750,159 @@ def leave_one_out_predict_change(mu_dict, data_dict, title="Predicting Change in
     fig, axes = plt.subplots(2, 2, figsize=(14, 12))
     axes = axes.flatten()
 
+    for idx, (category_name, [pre_idx, post_idx]) in enumerate(updrs_categories.items()):
+        # Get change in UPDRS
+        updrs_pre = np.array([data_dict[pid][pre_idx] for pid in patient_ids])
+        updrs_post = np.array([data_dict[pid][post_idx] for pid in patient_ids])
+        delta_updrs = updrs_pre - updrs_post
+
+        y_true = []
+        y_pred = []
+
+        for i in range(len(patient_ids)):
+            # LOSO split
+            X_train = np.delete(delta_mu, i, axis=0)
+            y_train = np.delete(delta_updrs, i, axis=0)
+            X_test = delta_mu[i].reshape(1, -1)
+
+            model = LinearRegression()
+            model.fit(X_train, y_train)
+            pred = model.predict(X_test)[0]
+
+            y_true.append(delta_updrs[i])
+            y_pred.append(pred)
+
+        # Convert to arrays
+        y_true = np.array(y_true)
+        y_pred = np.array(y_pred)
+
+        # Plotting
+        sns.regplot(x=y_true, y=y_pred, ax=axes[idx], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[idx].set_xlabel(f"True Δ {category_name} (Functional Improvement)")
+        axes[idx].set_ylabel(f"Predicted Δ {category_name}")
+        axes[idx].set_title(f"Direct Regression on Δ {category_name}")
+
+        r, p_value = pearsonr(y_true, y_pred)
+        axes[idx].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                           fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16)
+    plt.tight_layout()
+    plt.show()
+
+def leave_one_out_linear_regression_and_plot_OFF(mu_dict, data_dict, title="LOSO Linear Regression Mu → UPDRS (OFF)"):
+    patient_ids = np.array(list(data_dict.keys()))
+
+    # Stack ON and OFF mus
+    mu = np.array(
+        [mu_dict[pid][0] for pid in patient_ids])  # (N_samples, 20)
+
+    # Prepare UPDRS categories and associated indices in your data_dict
+    updrs_categories = {
+        "UPDRS-II": [5], # UPDRS-II OFF
+        "UPDRS-III": [7], # UPDRS-III OFF
+        "UPDRS-II - walking": [1], # UPDRS-II walking OFF
+        "UPDRS-III - walking": [3] # UPDRS-III walking OFF
+    }
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
     for idx, (category_name, updrs_indices) in enumerate(updrs_categories.items()):
-        # True UPDRS scores
-        updrs_pre = np.array([data_dict[pid][updrs_indices[0]] for pid in patient_ids])
-        updrs_post = np.array([data_dict[pid][updrs_indices[1]] for pid in patient_ids])
+        # Stack ON and OFF UPDRS scores for this category
+        updrs = np.array([data_dict[pid][updrs_indices[0]] for pid in patient_ids])
 
-        n_samples = mu_pre.shape[0]
-        true_change = []  # True pre - post
-        predicted_change = []  # Predicted pre - post
+        n_samples = mu.shape[0]
+        y_true = []
+        y_pred = []
 
+        # Leave-one-out cross-validation
         for i in range(n_samples):
-            # Leave out patient i
-            train_idx = np.arange(n_samples) != i
-
-            # Train only on other patients
-            X_train = np.vstack([mu_pre[train_idx], mu_post[train_idx]])
-            y_train = np.hstack([updrs_pre[train_idx], updrs_post[train_idx]])
+            X_train = np.delete(mu, i, axis=0)
+            y_train = np.delete(updrs, i, axis=0)
+            X_test = mu[i].reshape(1, -1)
+            y_test = updrs[i]
 
             model = LinearRegression()
             model.fit(X_train, y_train)
 
-            # Predict pre and post for left-out patient
-            pre_pred = model.predict(mu_pre[i].reshape(1, -1))[0]
-            post_pred = model.predict(mu_post[i].reshape(1, -1))[0]
+            y_hat = model.predict(X_test)[0]
 
-            # Compute changes (positive = improvement)
-            delta_true = updrs_pre[i] - updrs_post[i]
-            delta_pred = pre_pred - post_pred
+            y_true.append(y_test)
+            y_pred.append(y_hat)
 
-            true_change.append(delta_true)
-            predicted_change.append(delta_pred)
+        y_true = np.array(y_true)
+        y_pred = np.array(y_pred)
 
-        true_change = np.array(true_change)
-        predicted_change = np.array(predicted_change)
-
-        # Plot like your preferred style
-        sns.regplot(x=true_change, y=predicted_change, ax=axes[idx], scatter_kws={"s": 50},
+        # Now plot like your preferred style
+        sns.regplot(x=y_true, y=y_pred, ax=axes[idx], scatter_kws={"s": 50},
                     line_kws={"color": "green"})
-        axes[idx].set_xlabel(f"True Δ {category_name} (Functional Improvement)")
-        axes[idx].set_ylabel(f"Predicted Δ {category_name}")
-        axes[idx].set_title(f"Predicting Change: {category_name}")
+        axes[idx].set_xlabel(f"True {category_name}")
+        axes[idx].set_ylabel(f"Predicted {category_name}")
+        axes[idx].set_title(f"LOSO Regression: {category_name}")
 
-        r, p_value = pearsonr(true_change, predicted_change)
+        # Calculate r and p
+        r, p_value = pearsonr(y_true, y_pred)
+        axes[idx].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                           fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16)
+    plt.tight_layout()
+    plt.show()
+
+def leave_one_out_linear_regression_and_plot_ON(mu_dict, data_dict, title="LOSO Linear Regression Mu → UPDRS (ON)"):
+    patient_ids = np.array(list(data_dict.keys()))
+
+    # Stack ON and OFF mus
+    mu = np.array([mu_dict[pid][1] for pid in patient_ids])  # (N_samples, 20)
+
+    # Prepare UPDRS categories and associated indices in your data_dict
+    updrs_categories = {
+        "UPDRS-II": [6], # UPDRS-II ON
+        "UPDRS-III": [8], # UPDRS-III ON
+        "UPDRS-II - walking": [2], # UPDRS-II walking ON
+        "UPDRS-III - walking": [4] # UPDRS-III walking ON
+    }
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for idx, (category_name, updrs_indices) in enumerate(updrs_categories.items()):
+        # Stack ON and OFF UPDRS scores for this category
+        updrs = np.array([data_dict[pid][updrs_indices[0]] for pid in patient_ids])
+
+        n_samples = mu.shape[0]
+        y_true = []
+        y_pred = []
+
+        # Leave-one-out cross-validation
+        for i in range(n_samples):
+            X_train = np.delete(mu, i, axis=0)
+            y_train = np.delete(updrs, i, axis=0)
+            X_test = mu[i].reshape(1, -1)
+            y_test = updrs[i]
+
+            model = LinearRegression()
+            model.fit(X_train, y_train)
+
+            y_hat = model.predict(X_test)[0]
+
+            y_true.append(y_test)
+            y_pred.append(y_hat)
+
+        y_true = np.array(y_true)
+        y_pred = np.array(y_pred)
+
+        # Now plot like your preferred style
+        sns.regplot(x=y_true, y=y_pred, ax=axes[idx], scatter_kws={"s": 50},
+                    line_kws={"color": "green"})
+        axes[idx].set_xlabel(f"True {category_name}")
+        axes[idx].set_ylabel(f"Predicted {category_name}")
+        axes[idx].set_title(f"LOSO Regression: {category_name}")
+
+        # Calculate r and p
+        r, p_value = pearsonr(y_true, y_pred)
         axes[idx].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
                            fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
 

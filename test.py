@@ -172,13 +172,13 @@ model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout
 optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
 
-# %% Train the model
-# train_losses, val_losses = uTraining.train_vae(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache)
-train_losses, val_losses, loss_dict = uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader_noOpenCap, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
-# Plot the losses
-uModels.plot_losses(train_losses, val_losses)
-# Plot the loss dict
-uModels.plot_loss_dict(loss_dict)
+# # %% Train the model
+# # train_losses, val_losses = uTraining.train_vae(model, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache)
+# train_losses, val_losses, loss_dict = uTraining.train_vae_save_best(model, optimizer, train_loader, val_loader_noOpenCap, device, numJoints, time_steps, num_epochs, scale_cache, savepath)
+# # Plot the losses
+# uModels.plot_losses(train_losses, val_losses)
+# # Plot the loss dict
+# uModels.plot_loss_dict(loss_dict)
 
 
 
@@ -456,7 +456,7 @@ distances, delta_distances = uPD.calculate_distance_to_healthy(healthy_mu_values
 PD_dict = uPD.add_metadata(distances, parkinsons_metadata_path)
 
 # # %% Plot distance vs UPDRS
-# uPD.plot_distance_vs_UPDRS(PD_dict)
+uPD.plot_distance_vs_UPDRS(PD_dict)
 
 # %% Plot distance vs UPDRS
 PD_dict_seperate = uPD.add_metadata_separate_updrs(distances, parkinsons_metadata_path)
@@ -481,11 +481,16 @@ uPD.plot_all_gait_speed_vs_updrs(PD_dict_seperate, gait_speeds)
 # %% mu vs UPDRS
 uPD.leave_one_out_linear_regression_and_plot(prepost_mu_values, PD_dict_seperate)
 
-# mu vs change UPDRS (trained on raw to predict change. is not trained on change)
-# uPD.leave_one_out_predict_change(prepost_mu_values, PD_dict_seperate)
+# mu vs change UPDRS (regresses to change in UPDRS)
+uPD.leave_one_out_predict_change(prepost_mu_values, PD_dict_seperate)
 
 # #save fig
 # fig.savefig("PD_MAE_1.svg", format="svg", bbox_inches="tight")
+
+# %% LOSO for on and off seperately
+# Call the function
+uPD.leave_one_out_linear_regression_and_plot_OFF(prepost_mu_values, PD_dict_seperate, title="LOSO Linear Regression Mu → UPDRS (OFF)")
+uPD.leave_one_out_linear_regression_and_plot_ON(prepost_mu_values, PD_dict_seperate, title="LOSO Linear Regression Mu → UPDRS (ON)")
 
 # %% Neuromuscular Disorders
 # Load the datasets
@@ -543,6 +548,51 @@ uNM.plot_TFT_vs_distances_nonLinear(healthy_distance, FSHD_distance, DM_distance
 
 print()
 print()
+
+# %% Plot the distance to healthy
+from scipy.stats import pearsonr
+
+# Combine distance dictionaries
+def combine_distance_dicts(distance_dicts, labels):
+    data = []
+    for d, label in zip(distance_dicts, labels):
+        for pid, vals in d.items():
+            data.append({
+                'patient_id': pid,
+                'group': label,
+                'gait_speed': vals['avg_gait_speed'],
+                'distance': vals['distance']
+            })
+    return pd.DataFrame(data)
+
+# Create DataFrame
+distance_dicts = [healthy_distance, FSHD_distance, DM_distance]
+labels = ['Healthy', 'FSHD', 'DM']
+df = combine_distance_dicts(distance_dicts, labels)
+
+# Plot
+plt.figure(figsize=(8, 6))
+sns.set(style="whitegrid")
+sns.despine(trim=True)
+
+# Scatter plot with group coloring
+scatter = sns.scatterplot(data=df, x='gait_speed', y='distance', hue='group', s=70)
+
+# Add single overall regression line (black)
+sns.regplot(data=df, x='gait_speed', y='distance', scatter=False, color='black', line_kws={'label': 'Overall Regression'})
+
+# Compute and display Pearson r
+r, p = pearsonr(df['gait_speed'], df['distance'])
+plt.text(0.05, 0.95, f"Pearson r = {r:.2f}", transform=plt.gca().transAxes,
+         fontsize=12, verticalalignment='top', bbox=dict(boxstyle="round", facecolor="white", edgecolor="black"))
+
+# Labels and legend
+plt.title("Gait Speed vs Distance (Grouped by Condition)")
+plt.xlabel("Average Gait Speed (m/s)")
+plt.ylabel("Distance from Healthy Distribution")
+plt.legend()
+plt.tight_layout()
+plt.show()
 
 # %% Fine tuning the VAE for neuromuscular datasets
 # train_loader_fine_tune, val_loader_fine_tune = makeDataset([NM_dataset], analysis_angles, batch_size=batch_size)
@@ -602,7 +652,7 @@ df_melted = df.melt(id_vars='Feature', var_name='Metric', value_name='Score')
 
 # Plot
 plt.figure(figsize=(8, 5))
-sns.barplot(data=df_melted, x='Feature', y='Score', hue='Metric')
+sns.barplot(data=df_melted, x='Metric', y='Score', hue='Feature')
 plt.ylim(0, 1.0)
 plt.title('SVM Classification Performance by Feature Set')
 plt.ylabel('Score')
