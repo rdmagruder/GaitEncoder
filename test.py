@@ -133,10 +133,10 @@ std = std.to(device)
 std[std == 0] = 1e-6
 
 # %% Define the model
-hidden_layers = [256, 128] # hidden layers for encoder and decoder
-z_dims = 15 # setting to 20 for RM ASB analysis
+hidden_layers = [256, 64] # hidden layers for encoder and decoder
+z_dims = 20 # setting to 20 for RM ASB analysis
 dropout = .1
-joint_masks = 1
+joint_masks = 0
 timepoint_masks = 0 # percentage of timepoints to mask
 alpha = 4 # weight for the reconstruction loss
 beta = 1 # weight for the KL divergence
@@ -147,8 +147,8 @@ c_gs = 1
 use_regression = False
 use_reparameterization = True
 
-num_epochs = 1000
-learning_rate = 7e-5
+num_epochs = 400
+learning_rate = 5e-5
 weight_decay = 1e-6
 zTrans_epochs = 64
 
@@ -159,14 +159,7 @@ Transformer_dims = 32
 num_heads = 4
 Transformer_layers = 2
 
-# # savepath = "VAE_25664_mu20_withOpenCap.pth" # 4 score mode collapse
-# savepath = "VAE_25664_mu16_withOpenCap.pth" # 4 score mode collapse
-# # savepath = "VAE_25664_mu20_noOpenCap.pth" # 4 score mode collapse
-# # savepath = "VAE_25664_mu16_noOpenCap.pth" # 1 score mode collapse
-# # savepath = "VAE_25664_mu15_noOpenCap.pth" # 1 score mode collapse
-
-savepath = "VAE_noRegression_256128_mu15_withOpenCap.pth" # sweep 19 #accidentally used 256 64
-# savepath = "WARNING_VAE_256128_mu25_noOpenCap_SPLIT_DATA_80_20.pth"
+savepath = "Final_VAE_noRegression_epoch400_25664_mu20.pth"
 
 normalization_params = (mean, std)
 
@@ -207,13 +200,13 @@ print()
 # print()
 # %% Plot the reconstruction of the model for all angles
 uTraining.plot_reconstruction(model, train_loader_HOA, val_loader_HOA, device, all_angles, len(all_angles))
-uTraining.plot_reconstruction(model, loader_NM, loader_NM, device, all_angles, len(all_angles))
+uTraining.plot_reconstruction(model, loader_NM, train_loader, device, all_angles, len(all_angles))
 # %% Print reconstructions
 print("All subjects Reconstruction MAE")
-train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, all_angles, analysis_angles)
+train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader_noWeighting, val_loader_noOpenCap, device, all_angles, analysis_angles)
 print()
 print("Healthy subjects Reconstruction MAE")
-train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy, val_loader_healthy, device, all_angles, analysis_angles)
+train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy_noWeighting, val_loader_healthy_noOpenCap, device, all_angles, analysis_angles)
 print()
 print("Parkinson's subjects Reconstruction MAE")
 train_MAE_parkinson, val_MAE_parkinson = uTraining.print_joint_reconstruction_mae_list(model, loader_parkinson, loader_parkinson, device, all_angles, analysis_angles)
@@ -269,7 +262,7 @@ uTraining.plot_linear_fit(model, train_loader, val_loader_noOpenCap, device, sub
 # # %% UMAP Visualization
 # uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
 training_mus, training_labels = uTraining.plot_latent_space_all_disorders(model, train_loader, device)
-uTraining.plot_latent_space_all_disorders(model, val_loader, device)
+uTraining.plot_latent_space_all_disorders(model, val_loader_noOpenCap, device)
 
 # Save the mus and labels to a csv file
 import pandas as pd
@@ -283,7 +276,7 @@ df.to_csv(r"C:\Users\MoBL2\DATA\VAE_Strides\latent_space_training.csv", index=Fa
 # # uTraining.plot_latent_space_all_disorders(model, val_loader, device)
 
 # %% Get all healthy mu
-train_mu_healthy, train_labels_healthy, val_mu_healthy, val_labels_healthy = uTraining.plot_linear_fit(model, train_loader_healthy_noWeighting, val_loader_healthy_noWeighting, device)
+train_mu_healthy, train_labels_healthy, val_mu_healthy, val_labels_healthy = uTraining.plot_linear_fit(model, train_loader_healthy_noWeighting, val_loader_healthy_noOpenCap, device)
 
 # get the average and std of mu
 ave_mu = np.mean(train_mu_healthy, axis=0)
@@ -298,7 +291,7 @@ plt.title("Latent Space Representation: Healthy Subjects")
 plt.show()
 
 # %% Display Latent of all Subjects
-train_mu, train_labels, val_mu, val_labels = uTraining.plot_linear_fit(model, train_loader_noWeighting, val_loader_noWeighting, device)
+train_mu, train_labels, val_mu, val_labels = uTraining.plot_linear_fit(model, train_loader_noWeighting, val_loader_noOpenCap, device)
 # get the average and std of mu
 ave_mu = np.mean(train_mu, axis=0)
 std_mu = np.std(train_mu, axis=0)
@@ -552,50 +545,75 @@ print()
 print()
 
 # %% Fine tuning the VAE for neuromuscular datasets
-train_loader_fine_tune, val_loader_fine_tune = makeDataset([NM_dataset], analysis_angles, batch_size=batch_size)
-# define a linear layer classifier of mu to 2 classes
-import torch.nn as nn
-import copy
-class LinearClassifier(nn.Module):
-    def __init__(self, input_dim, output_dim):
-        super(LinearClassifier, self).__init__()
-        self.fc = nn.Linear(input_dim, output_dim)
+# train_loader_fine_tune, val_loader_fine_tune = makeDataset([NM_dataset], analysis_angles, batch_size=batch_size)
+# # define a linear layer classifier of mu to 2 classes
+# import torch.nn as nn
+# import copy
+# class LinearClassifier(nn.Module):
+#     def __init__(self, input_dim, output_dim):
+#         super(LinearClassifier, self).__init__()
+#         self.fc = nn.Linear(input_dim, output_dim)
+#
+#     def forward(self, x):
+#         return self.fc(x)
+#
+# # Define the model
+# classifier = LinearClassifier(z_dims, 2).to(device)
+# delta = 10
+#
+# model_FT = copy.deepcopy(model)
+# model_FT.load_state_dict(torch.load(savepath, weights_only=True))
+# # define savepath as the old savepath with _fine_tune added before the .pth
+# savepath_FT = savepath.replace(".pth", "_fine_tune.pth")
+# uTraining.fine_tune_vae_save_best(model_FT, classifier, train_loader_fine_tune, val_loader_fine_tune, device, numJoints, time_steps, zTrans_epochs, scale_cache, savepath_FT, delta)
+# # load the fine-tuned model
+# model_FT.load_state_dict(torch.load(savepath_FT, weights_only=True))
+# model_FT.eval()
 
-    def forward(self, x):
-        return self.fc(x)
-
-# Define the model
-classifier = LinearClassifier(z_dims, 2).to(device)
-delta = 10
-
-model_FT = copy.deepcopy(model)
-model_FT.load_state_dict(torch.load(savepath, weights_only=True))
-# define savepath as the old savepath with _fine_tune added before the .pth
-savepath_FT = savepath.replace(".pth", "_fine_tune.pth")
-uTraining.fine_tune_vae_save_best(model_FT, classifier, train_loader_fine_tune, val_loader_fine_tune, device, numJoints, time_steps, zTrans_epochs, scale_cache, savepath_FT, delta)
-# load the fine-tuned model
-model_FT.load_state_dict(torch.load(savepath_FT, weights_only=True))
-model_FT.eval()
-
-# %% Plot the Latent space of the model
-uTraining.plot_latent_space_all_disorders(model, val_loader_fine_tune, device)
-uTraining.plot_latent_space_all_disorders(model_FT, val_loader_fine_tune, device)
-
-healthy_mu_FT, FSHD_mu_FT, DM_mu_FT = uNM.get_NM_mu_values(model_FT, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
-
-healthy_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_FT)
-FSHD_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_FT)
-DM_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_FT)
-fig = uNM.plot_NM_vs_metric(healthy_distance_FT, FSHD_distance_FT, DM_distance_FT, NM_file_path, metric="Deviation from Mean Unimpaired")
+# # %% Plot the Latent space of the model
+# uTraining.plot_latent_space_all_disorders(model, val_loader_fine_tune, device)
+# uTraining.plot_latent_space_all_disorders(model_FT, val_loader_fine_tune, device)
+#
+# healthy_mu_FT, FSHD_mu_FT, DM_mu_FT = uNM.get_NM_mu_values(model_FT, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
+#
+# healthy_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_FT)
+# FSHD_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_FT)
+# DM_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_FT)
+# fig = uNM.plot_NM_vs_metric(healthy_distance_FT, FSHD_distance_FT, DM_distance_FT, NM_file_path, metric="Deviation from Mean Unimpaired")
 
 # %% Train SVMs
 label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
 class_names = ['Healthy', 'FSHD', 'DM']
 
+acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(healthy_mu, FSHD_mu, DM_mu, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+acc_parker, f1_parker = uNM.run_feature_svm_cv(healthy_mu, FSHD_mu, DM_mu, feature_key="parker_features", label_map=label_map, class_names=class_names)
 acc_mu, f1_mu = uNM.run_feature_svm_cv(healthy_mu, FSHD_mu, DM_mu, feature_key="mu", label_map=label_map, class_names=class_names)
+# acc_muFT, f1_muFT = uNM.run_feature_svm_cv(healthy_mu_FT, FSHD_mu_FT, DM_mu_FT, feature_key="mu", label_map=label_map, class_names=class_names)
+
+results = {
+    'Feature': ['10mwt_features', 'parker_features', 'mu'],#, 'mu_FT'],
+    'Accuracy': [acc_10mwt, acc_parker, acc_mu],#, acc_muFT],
+    'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu],#, f1_muFT]
+}
+
+# Convert to long-form DataFrame for seaborn
+df = pd.DataFrame(results)
+df_melted = df.melt(id_vars='Feature', var_name='Metric', value_name='Score')
+
+# Plot
+plt.figure(figsize=(8, 5))
+sns.barplot(data=df_melted, x='Feature', y='Score', hue='Metric')
+plt.ylim(0, 1.0)
+plt.title('SVM Classification Performance by Feature Set')
+plt.ylabel('Score')
+plt.xlabel('Feature Set')
+plt.legend(title='Metric')
+sns.despine(trim=True)
+plt.tight_layout()
+plt.show()
 
 # %% Save the model
-torch.save(model.state_dict(), "OLD_models/noPelvisAndOrLumbarNegation/model_test.pth")
+torch.save(model.state_dict(), "model_backup.pth")
 
 
 # %% Counting patients

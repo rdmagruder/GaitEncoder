@@ -126,17 +126,19 @@ def get_prepost_mu_values(vae, data_loader, device):
     return {patient_id: (off_mu_avg[patient_id], on_mu_avg[patient_id]) for patient_id in common_patients}
 
 # Calculate the distance between on and off states to healthy control group
-def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict):
+def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict, normalized=True):
     distances = {}
     delta_distances = {}
 
     for patient_id, (off_mu, on_mu) in prepost_mu_dict.items():
         # off_distance = np.linalg.norm(healthy_mu - off_mu)
         # on_distance = np.linalg.norm(healthy_mu - on_mu)
-        # off_distance = uTraining.get_mahalanobis_distance(off_mu, healthy_mu)
-        # on_distance = uTraining.get_mahalanobis_distance(on_mu, healthy_mu)
-        off_distance = uTraining.get_normalized_mahalanobis_distance(off_mu, healthy_mu)
-        on_distance = uTraining.get_normalized_mahalanobis_distance(on_mu, healthy_mu)
+        if normalized:
+            off_distance = uTraining.get_normalized_mahalanobis_distance(off_mu, healthy_mu)
+            on_distance = uTraining.get_normalized_mahalanobis_distance(on_mu, healthy_mu)
+        else:
+            off_distance = uTraining.get_mahalanobis_distance(off_mu, healthy_mu)
+            on_distance = uTraining.get_mahalanobis_distance(on_mu, healthy_mu)
         distances[patient_id] = (off_distance, on_distance)
 
         delta_distances[patient_id] = off_distance - on_distance

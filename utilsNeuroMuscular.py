@@ -163,15 +163,20 @@ def get_NM_svd_values(components, NM_loader, healthy_loader, all_joints, desired
 
 
 
-def calculate_distance_to_healthy(healthy_mu, mu_dict):
+def calculate_distance_to_healthy(healthy_mu, mu_dict, normalized=True):
     distance_to_healthy = {}
     for patient_id, values in mu_dict.items():
         mu = values["mu"]  # Extract the mu values
         gait_speed = values["gait_speed"]  # Extract the gait speed
+        if normalized:
+            # Calculate the normalized Mahalanobis distance
+            distance = uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu)
+        else:
+            # Calculate the Mahalanobis distance
+            distance = uTraining.get_mahalanobis_distance(mu, healthy_mu)
         distance_to_healthy[patient_id] = {
             # "distance": np.linalg.norm(mu - healthy_mu),
-            # "distance": uTraining.get_mahalanobis_distance(mu, healthy_mu),
-            "distance": uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu),
+            "distance": distance,
             "avg_gait_speed": gait_speed
         }
     return distance_to_healthy

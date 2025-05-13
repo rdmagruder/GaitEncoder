@@ -121,65 +121,30 @@ wandb.login()
 
 # %% Set up the sweep
 # Wide Sweep
-sweep_config = {
-    'method': 'random',
-    'metric': {
-        'name': 'val_MAE',
-        'goal': 'minimize'
-    },
-
-    'parameters': {
-        'hidden_layers': {
-            'values': [[512, 256, 128], [256, 128], [256, 64], [512, 128, 64]]
-        },
-        'z_dims': {'value': 20},
-
-        'dropout': {'values': [0, .1, .2, .3]},
-        'joint_masks': {'values': [0, 1, 2, 4, 8]},
-        'timepoint_masks': {'values': [0, .1, .2, .4]},
-
-        'alpha': {'values': [2, 4, 8]}, # Weight for reconstruction loss
-        'beta': {'value': 1}, # Weight for KL divergence
-        'gamma': {'values': [1, 2, 4]}, # Weight for gait speed loss
-        'use_regression': {'value': False},
-
-        'num_epochs': {'value': 400},
-        'learning_rate': {'values': [1e-3, 5e-4, 1e-4, 5e-5, 1e-5, 5e-6]},
-        'weight_decay': {'value': 1e-6},
-        'use_reparameterization': {'value': True},
-
-        # 'transformer_dims': {'value': 40},
-        # 'transformer_heads': {'value': 4},
-        # 'transformer_layers': {'values': [1, 2]},
-    }
-}
-
-# Fine Grained Sweep
 # sweep_config = {
-#     'method': 'grid',
+#     'method': 'random',
 #     'metric': {
-#         'name': 'stroke_distance', # 'val_MAE_healthy',
-#         'goal': 'maximize' # 'minimize'
+#         'name': 'val_MAE',
+#         'goal': 'minimize'
 #     },
 #
 #     'parameters': {
 #         'hidden_layers': {
-#             'value': [512, 256, 128]
+#             'values': [[512, 256, 128], [256, 128], [256, 64], [512, 128, 64]]
 #         },
-#         'z_dims': {'value': 16},
+#         'z_dims': {'value': 20},
 #
-#         'dropout': {'value': .1},
-#         'joint_masks': {'values': [0, 1]},
-#         'timepoint_masks': {'values': [0, .1, .2]},
+#         'dropout': {'values': [0, .1, .2, .3]},
+#         'joint_masks': {'values': [0, 1, 2, 4, 8]},
+#         'timepoint_masks': {'values': [0, .1, .2, .4]},
 #
-#         'alpha': {'value': 4}, # Weight for reconstruction loss
+#         'alpha': {'values': [2, 4, 8]}, # Weight for reconstruction loss
 #         'beta': {'value': 1}, # Weight for KL divergence
-#         'gamma': {'value': 2}, # Weight for gait speed loss
-#         'use_regression': {'value': True},
+#         'gamma': {'values': [1, 2, 4]}, # Weight for gait speed loss
+#         'use_regression': {'value': False},
 #
-#         'num_epochs': {'value': 250},
-#         # close around 1e-4
-#         'learning_rate': {'values': [7.5e-4, 5e-4, 2.5e-4, 1e-4, 7.5e-5]},
+#         'num_epochs': {'value': 400},
+#         'learning_rate': {'values': [1e-3, 5e-4, 1e-4, 5e-5, 1e-5, 5e-6]},
 #         'weight_decay': {'value': 1e-6},
 #         'use_reparameterization': {'value': True},
 #
@@ -188,6 +153,41 @@ sweep_config = {
 #         # 'transformer_layers': {'values': [1, 2]},
 #     }
 # }
+
+# Fine Grained Sweep
+sweep_config = {
+    'method': 'grid',
+    'metric': {
+        'name': 'val_MAE_healthy',
+        'goal': 'minimize'
+    },
+
+    'parameters': {
+        'hidden_layers': {
+            'value': [256, 64]
+        },
+        'z_dims': {'value': 20},
+
+        'dropout': {'value': .1},
+        'joint_masks': {'values': [0, 1]},
+        'timepoint_masks': {'values': [0, .1]},
+
+        'alpha': {'value': 4}, # Weight for reconstruction loss
+        'beta': {'value': 1}, # Weight for KL divergence
+        'gamma': {'value': 2}, # Weight for gait speed loss
+        'use_regression': {'value': False},
+
+        'num_epochs': {'value': 400},
+        # close around 5e-5
+        'learning_rate': {'values': [2e-5, 3e-5, 4e-5, 5e-5, 6e-5, 7e-5, 8e-5]},
+        'weight_decay': {'value': 1e-6},
+        'use_reparameterization': {'value': True},
+
+        # 'transformer_dims': {'value': 40},
+        # 'transformer_heads': {'value': 4},
+        # 'transformer_layers': {'values': [1, 2]},
+    }
+}
 sweep_id = wandb.sweep(sweep_config, project='gait-variational-autoencoder')
 
 # %% Define the sweep function
@@ -214,7 +214,7 @@ def sweep():
 
     scale_cache = alpha, beta, gamma, loss_type
 
-    savepath = f"temp_VAE.py"
+    savepath = f"temp_VAE.pth"
 
     normalization_params = (mean, std)
 
