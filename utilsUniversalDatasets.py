@@ -496,3 +496,38 @@ def makeDatasetSubset(dataset_paths: List[str], joint_names: List[str],
 
     # For fine-tuning, train and val can be the same unless using LOSO or internal splits
     return create_dataloaders(full_data, full_data, batch_size=batch_size)
+
+def makeDataset_no_split_multiple(dataset_paths, joint_names, batch_size=64):
+    """
+    Load multiple datasets without splitting into train/val/test for post-analysis.
+    Returns a single DataLoader with all subjects included.
+    """
+    all_features = []
+    all_metadata = []
+    all_masks = []
+
+    for dataset_path in dataset_paths:
+        print(f"Loading dataset from {dataset_path}...")
+
+        patient_data = load_dataset(dataset_path, joint_names)
+
+        for patient_id, data in patient_data.items():
+            all_features.append(data["features"])
+            all_metadata.append(data["metadata"])
+            all_masks.append(data["mask"])
+
+    # Concatenate metadata
+    full_metadata = pd.concat(all_metadata, ignore_index=True)
+
+    # Create dataset and DataLoader
+    full_dataset = CustomDataset(all_features, full_metadata, all_masks)
+    full_loader = DataLoader(full_dataset, batch_size=batch_size, shuffle=False, collate_fn=custom_collate_fn)
+
+    # Print summary
+    num_samples = len(full_dataset)
+    num_subjects = len(full_metadata['patientId'].unique())
+    print(f"Combined dataset loaded with {num_samples} samples from {num_subjects} unique subjects.")
+
+    return full_loader
+
+

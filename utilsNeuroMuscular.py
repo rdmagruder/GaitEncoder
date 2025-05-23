@@ -12,6 +12,8 @@ from sklearn.metrics import r2_score, confusion_matrix, classification_report
 from sklearn.preprocessing import PolynomialFeatures
 from sklearn.model_selection import StratifiedKFold
 from sklearn.svm import SVC
+from scipy.stats import pearsonr
+
 
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
     vae.eval()
@@ -28,7 +30,7 @@ def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
         features = features.to(device)
 
         with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
+            _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
             patient_id = metadata[i]['patientId']
@@ -46,7 +48,7 @@ def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
         features = features.to(device)
 
         with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
+            _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
             patient_id = metadata[i]['patientId']
@@ -297,35 +299,33 @@ def plot_TFT_vs_distances(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv
     for patient_id, values in DM_dict.items():
         data.append(["DM", values["distance"], metadata.loc[patient_id, "tft_tug"]])
 
-    df_melted = pd.DataFrame(data, columns=["Condition", "Distance", "tft_tug"])
+    df = pd.DataFrame(data, columns=["Condition", "Distance", "tft_tug"])
 
     # Fit linear regression
-    X = df_melted["tft_tug"].values.reshape(-1, 1)
-    y = df_melted["Distance"].values
-    model = LinearRegression()
-    model.fit(X, y)
-    y_pred = model.predict(X)
-    r2 = r2_score(y, y_pred)
 
-    # Scatterplot with regression line
     fig, ax = plt.subplots(figsize=(8, 8))
-    sns.scatterplot(data=df_melted, x="tft_tug", y="Distance", hue="Condition",
+    sns.scatterplot(data=df, x="tft_tug", y="Distance", hue="Condition",
                     palette=["blue", "red", "green"], ax=ax)
 
-    # Plot line of best fit
-    x_vals = np.linspace(X.min(), X.max(), 100).reshape(-1, 1)
-    y_vals = model.predict(x_vals)
-    ax.plot(x_vals, y_vals, color='black', linestyle='--', label=f"Fit: $R^2$ = {r2:.2f}")
+    X = df["tft_tug"].values
+    y = df["Distance"].values
+    r, p = pearsonr(X, y)
 
-    # Formatting
+    # Plot regression line + 95% CI
+    sns.regplot(x="tft_tug", y="Distance", data=df, scatter=False,
+                ax=ax, line_kws={"color": "black"})
+
+    # Annotate
+    ax.annotate(f"r = {r:.2f}\np = {p:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    # Labels and formatting
     ax.set_title(title)
-    ax.set_ylabel("Gait Impairment Score (GIS)")
     ax.set_xlabel("TFT TUG (s)")
-    ax.grid(False)
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
+    ax.set_ylabel("Gait Impairment Score (GIS)")
+    sns.despine(trim=True)
     ax.legend()
-
+    plt.tight_layout()
     plt.show()
 
 def plot_TFT_vs_distances_nonLinear(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv,
@@ -378,14 +378,12 @@ def plot_TFT_vs_distances_nonLinear(healthy_dict, FSHD_dict, DM_dict, path_to_me
 
     plt.show()
 
-def run_feature_svm_cv(healthy_dict, FSHD_dict, DM_dict, feature_key, label_map, class_names, plot_title=None):
+def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_title=None):
     """
-    Perform 5-fold cross-validation using SVM on the given feature key (e.g., 'mu', 'parker_features', '10mwt_features').
+    Perform 5-fold cross-validation using SVM on the given feature key.
 
     Args:
-        healthy_dict (dict): Dictionary of healthy subjects with feature_key inside each.
-        FSHD_dict (dict): Dictionary of FSHD subjects.
-        DM_dict (dict): Dictionary of DM subjects.
+        subject_dicts (list): List of (label_str, subject_dict) tuples.
         feature_key (str): Key inside each subject dict to extract features from.
         label_map (dict): Mapping from label names to integers.
         class_names (list): List of class names in correct order.
@@ -396,8 +394,7 @@ def run_feature_svm_cv(healthy_dict, FSHD_dict, DM_dict, feature_key, label_map,
     """
     X, y = [], []
 
-    # Collect features and labels
-    for subj_dict, label_str in zip([healthy_dict, FSHD_dict, DM_dict], ['Healthy', 'FSHD', 'DM']):
+    for label_str, subj_dict in subject_dicts:
         for sample in subj_dict.values():
             X.append(sample[feature_key])
             y.append(label_map[label_str])
@@ -440,3 +437,118 @@ def run_feature_svm_cv(healthy_dict, FSHD_dict, DM_dict, feature_key, label_map,
     print(classification_report(all_y_true, all_y_pred, target_names=class_names))
 
     return acc, f1_weighted
+
+
+def get_NM_mu_strides(vae, NM_loader, healthy_loader, device, add_meta=None):
+    vae.eval()
+    healthy_values = defaultdict(list)
+    FSHD_values = defaultdict(list)
+    DM_values = defaultdict(list)
+
+    if add_meta is not None:
+        parker_features_df = pd.read_csv(r'C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv')
+        parker_features_df['ID'] = parker_features_df['ID'].astype(str)
+
+    def process_batch(loader):
+        for batch in loader:
+            features, metadata = batch['features'], batch['metadata']
+            features = features.to(device)
+
+            with torch.no_grad():
+                _, _, mu, _, _ = vae(features, use_reparam=False)
+
+            for i in range(len(metadata)):
+                patient_id = metadata[i]['patientId']
+                gait_speed = metadata[i]['gait_speed']
+                tag = metadata[i]['subjectTags']
+                mu_val = mu[i].cpu().numpy()
+
+                entry = (mu_val, gait_speed)
+
+                if tag == '[\'healthy\']':
+                    healthy_values[patient_id].append(entry)
+                elif tag == '[\'FSHD\']':
+                    FSHD_values[patient_id].append(entry)
+                elif tag == '[\'DM\']':
+                    DM_values[patient_id].append(entry)
+
+    process_batch(NM_loader)
+    process_batch(healthy_loader)
+
+    if add_meta is not None:
+        def add_features(values_dict):
+            for patient_id in values_dict.keys():
+                rows = parker_features_df[parker_features_df['ID'] == patient_id]
+                if not rows.empty:
+                    parker_feats = rows.drop(columns=['ID', 'day']).mean(axis=0).values
+                    ten_mwt_feats = rows[[col for col in rows.columns if col.startswith('10mwt')]].mean(axis=0).values
+                else:
+                    parker_feats = np.full(parker_features_df.shape[1] - 2, np.nan)
+                    ten_mwt_feats = np.full(len([col for col in parker_features_df.columns if col.startswith('10mwt')]), np.nan)
+
+                for i in range(len(values_dict[patient_id])):
+                    values_dict[patient_id][i] += (parker_feats, ten_mwt_feats)
+
+        add_features(healthy_values)
+        add_features(FSHD_values)
+        add_features(DM_values)
+
+    return healthy_values, FSHD_values, DM_values
+
+
+def calculate_average_stride_distance_to_healthy(healthy_mu, stride_mu_dict, normalized=True):
+    distance_to_healthy = {}
+
+    for patient_id, values in stride_mu_dict.items():
+        mu_stride_vals = [entry[0] for entry in values]
+        gait_speeds = [entry[1] for entry in values]
+
+        if normalized:
+            distances = [uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu) for mu in mu_stride_vals]
+        else:
+            distances = [uTraining.get_mahalanobis_distance(mu, healthy_mu) for mu in mu_stride_vals]
+
+        avg_distance = np.mean(distances)
+        avg_gait_speed = np.mean(gait_speeds)
+
+        distance_to_healthy[patient_id] = {
+            "distance": avg_distance,
+            "avg_gait_speed": avg_gait_speed
+        }
+
+    return distance_to_healthy
+
+def get_NM_svd_strides(components, NM_loader, healthy_loader, all_joints, desired_joints):
+    joint_indices = [all_joints.index(joint) for joint in desired_joints]
+
+    healthy_values = defaultdict(list)
+    FSHD_values = defaultdict(list)
+    DM_values = defaultdict(list)
+
+    def process_batch(loader, values_dicts):
+        for batch in loader:
+            features, metadata = batch['features'], batch['metadata']
+            features = features[:, :, joint_indices]
+
+            flat_features = features.reshape(features.shape[0], -1)
+            projected = torch.matmul(flat_features, components)
+
+            for i in range(len(metadata)):
+                patient_id = metadata[i]['patientId']
+                gait_speed = metadata[i]['gait_speed']
+                tag = metadata[i]['subjectTags']
+
+                vector = projected[i].cpu().numpy()
+                entry = (vector, gait_speed)
+
+                if tag == '[\'healthy\']':
+                    values_dicts['healthy'][patient_id].append(entry)
+                elif tag == '[\'FSHD\']':
+                    values_dicts['FSHD'][patient_id].append(entry)
+                elif tag == '[\'DM\']':
+                    values_dicts['DM'][patient_id].append(entry)
+
+    process_batch(NM_loader, {'healthy': healthy_values, 'FSHD': FSHD_values, 'DM': DM_values})
+    process_batch(healthy_loader, {'healthy': healthy_values, 'FSHD': FSHD_values, 'DM': DM_values})
+
+    return healthy_values, FSHD_values, DM_values

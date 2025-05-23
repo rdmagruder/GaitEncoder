@@ -15,9 +15,9 @@ class Encoder(nn.Module):
                 self.layers.append(nn.Linear(input_dim, hidden_layers[i]))
             else:
                 self.layers.append(nn.Linear(hidden_layers[i-1], hidden_layers[i]))
-            self.layers.append(nn.ReLU())  # Apply ReLU before normalization
             self.layers.append(nn.LayerNorm(hidden_layers[i]))
-            self.layers.append(nn.Dropout(dropout))  # Dropout applied after LayerNorm
+            self.layers.append(nn.ReLU())
+            self.layers.append(nn.Dropout(dropout))
 
         self.fc_mu = nn.Linear(hidden_layers[-1], latent_dim)
         self.fc_log_var = nn.Linear(hidden_layers[-1], latent_dim)
@@ -38,8 +38,8 @@ class Decoder(nn.Module):
                 self.layers.append(nn.Linear(latent_dim, hidden_layers[i]))
             else:
                 self.layers.append(nn.Linear(hidden_layers[i-1], hidden_layers[i]))
-            self.layers.append(nn.ReLU())  # Apply ReLU before normalization
             self.layers.append(nn.LayerNorm(hidden_layers[i]))
+            self.layers.append(nn.ReLU())
             self.layers.append(nn.Dropout(dropout))  # Dropout after LayerNorm
 
         self.fc_out = nn.Linear(hidden_layers[-1], output_dim)
@@ -52,7 +52,7 @@ class Decoder(nn.Module):
 
 
 class VariationalAutoEncoder(nn.Module):
-    def __init__(self, input_dim, hidden_layers, z_dims, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, use_reparam=True, normalize=(0, 1)):
+    def __init__(self, input_dim, hidden_layers, z_dims, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, normalize=(0, 1)):
         super(VariationalAutoEncoder, self).__init__()
         self.encoder = Encoder(input_dim, hidden_layers, z_dims, dropout)
         self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
@@ -61,7 +61,6 @@ class VariationalAutoEncoder(nn.Module):
         self.c_gs = c_gs
         self.gait_speed_regressor = nn.Linear(z_dims, 1)
         self.use_gs_regressor = use_gs_regressor
-        self.use_reparam = use_reparam
         self.normalize_mean = normalize[0]
         self.normalize_std = normalize[1]
 
@@ -70,7 +69,7 @@ class VariationalAutoEncoder(nn.Module):
         eps = torch.randn_like(std)
         return mu + eps * std
 
-    def forward(self, x):
+    def forward(self, x, use_reparam=True):
         if self.training:
             x = mask_joint_timeseries(x, num_masked=self.num_masked)
             x = mask_timepoints(x, timepoint_mask=self.timepoint_mask)
@@ -80,10 +79,12 @@ class VariationalAutoEncoder(nn.Module):
 
         x = x.view(x.shape[0], -1)
         mu, log_var = self.encoder(x)
-        if self.use_reparam:
+
+        if use_reparam:
             z = self.reparameterization(mu, log_var)
         else:
             z = mu
+
         x_recon = self.decoder(z)
         x_recon = x_recon.view(x.shape[0], 24, -1)
 
@@ -99,6 +100,70 @@ class VariationalAutoEncoder(nn.Module):
             pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
 
         return x_recon, z, mu, log_var, pred_gait_speed
+
+class Transformer_VariationalAutoEncoder(nn.Module):
+    def __init__(self, input_dim, hidden_layers, z_dims, transformer_dim, num_heads, num_layers, dropout=0.2,
+                 num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, normalize=(0, 1)):
+        super(Transformer_VariationalAutoEncoder, self).__init__()
+
+        self.num_masked = num_masked
+        self.timepoint_mask = timepoint_mask
+        self.c_gs = c_gs
+        self.use_gs_regressor = use_gs_regressor
+
+        self.input_proj = nn.Linear(input_dim // 24, transformer_dim)
+
+        encoder_layers = nn.TransformerEncoderLayer(d_model=transformer_dim, nhead=num_heads,
+                                                    dim_feedforward=4 * transformer_dim, dropout=dropout,
+                                                    batch_first=True)
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layers, num_layers=num_layers)
+
+        self.encoder = Encoder(transformer_dim * 24, hidden_layers, z_dims, dropout)
+        self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
+
+        self.gait_speed_regressor = nn.Linear(z_dims, 1)
+
+        self.normalize_mean = normalize[0]
+        self.normalize_std = normalize[1]
+
+    def reparameterization(self, mu, log_var):
+        std = torch.exp(0.5 * log_var)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def forward(self, x, use_reparam=True):
+        if self.training:
+            x = mask_joint_timeseries(x, num_masked=self.num_masked)
+            x = mask_timepoints(x, timepoint_mask=self.timepoint_mask)
+
+        # Normalization
+        x = (x - self.normalize_mean) / self.normalize_std
+
+        x = self.input_proj(x)
+        x = self.transformer_encoder(x)
+        x = x.contiguous().view(x.shape[0], -1)
+
+        mu, log_var = self.encoder(x)
+        if use_reparam:
+            z = self.reparameterization(mu, log_var)
+        else:
+            z = mu
+        x_recon = self.decoder(z)
+
+        x_recon = x_recon.view(x.shape[0], 24, -1)
+        # Un-normalization
+        x_recon = x_recon * self.normalize_std + self.normalize_mean
+
+        norm_z_distance = torch.norm(mu, p=2, dim=1) / torch.sqrt(
+            torch.tensor(mu.shape[1], device=mu.device, dtype=mu.dtype))
+
+        if self.use_gs_regressor:
+            pred_gait_speed = self.gait_speed_regressor(mu).squeeze(-1)
+        else:
+            pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
+
+        return x_recon, z, mu, log_var, pred_gait_speed
+
 
 class BiLSTM_VariationalAutoEncoder(nn.Module):
     def __init__(self, input_dim, hidden_layers, z_dims, lstm_dim, num_layers, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, use_reparam=True):
@@ -143,70 +208,6 @@ class BiLSTM_VariationalAutoEncoder(nn.Module):
 
         return x_recon, z, mu, log_var, pred_gait_speed
 
-
-class Transformer_VariationalAutoEncoder(nn.Module):
-    def __init__(self, input_dim, hidden_layers, z_dims, transformer_dim, num_heads, num_layers, dropout=0.2,
-                 num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, use_reparam=True, normalize=(0, 1)):
-        super(Transformer_VariationalAutoEncoder, self).__init__()
-
-        self.num_masked = num_masked
-        self.timepoint_mask = timepoint_mask
-        self.c_gs = c_gs
-        self.use_gs_regressor = use_gs_regressor
-
-        self.input_proj = nn.Linear(input_dim // 24, transformer_dim)
-
-        encoder_layers = nn.TransformerEncoderLayer(d_model=transformer_dim, nhead=num_heads,
-                                                    dim_feedforward=4 * transformer_dim, dropout=dropout,
-                                                    batch_first=True)
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layers, num_layers=num_layers)
-
-        self.encoder = Encoder(transformer_dim * 24, hidden_layers, z_dims, dropout)
-        self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
-
-        self.gait_speed_regressor = nn.Linear(z_dims, 1)
-        self.use_reparam = use_reparam
-
-        self.normalize_mean = normalize[0]
-        self.normalize_std = normalize[1]
-
-    def reparameterization(self, mu, log_var):
-        std = torch.exp(0.5 * log_var)
-        eps = torch.randn_like(std)
-        return mu + eps * std
-
-    def forward(self, x):
-        if self.training:
-            x = mask_joint_timeseries(x, num_masked=self.num_masked)
-            x = mask_timepoints(x, timepoint_mask=self.timepoint_mask)
-
-        # Normalization
-        x = (x - self.normalize_mean) / self.normalize_std
-
-        x = self.input_proj(x)
-        x = self.transformer_encoder(x)
-        x = x.contiguous().view(x.shape[0], -1)
-
-        mu, log_var = self.encoder(x)
-        if self.use_reparam and self.training:
-            z = self.reparameterization(mu, log_var)
-        else:
-            z = mu
-        x_recon = self.decoder(z)
-
-        x_recon = x_recon.view(x.shape[0], 24, -1)
-        # Un-normalization
-        x_recon = x_recon * self.normalize_std + self.normalize_mean
-
-        norm_z_distance = torch.norm(mu, p=2, dim=1) / torch.sqrt(
-            torch.tensor(mu.shape[1], device=mu.device, dtype=mu.dtype))
-
-        if self.use_gs_regressor:
-            pred_gait_speed = self.gait_speed_regressor(mu).squeeze(-1)
-        else:
-            pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
-
-        return x_recon, z, mu, log_var, pred_gait_speed
 
 def GS_loss(pred_gait_speed, gait_speed):#L2 loss
     return torch.mean((pred_gait_speed - gait_speed)**2)

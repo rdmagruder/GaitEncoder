@@ -27,7 +27,7 @@ def get_mu_values(vae, data_loader, device):
         features = features.to(device)
 
         with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
+            _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
             patient_id = metadata[i]['patientId']
@@ -109,7 +109,7 @@ def get_prepost_mu_values(vae, data_loader, device):
         features = features.to(device)
 
         with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
+            _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
             patient_id = metadata[i]['patientId']
@@ -124,6 +124,33 @@ def get_prepost_mu_values(vae, data_loader, device):
     # Only return patients with both on and off states
     common_patients = set(off_mu_avg.keys()).intersection(on_mu_avg.keys())
     return {patient_id: (off_mu_avg[patient_id], on_mu_avg[patient_id]) for patient_id in common_patients}
+
+def get_prepost_mu_strides(vae, data_loader, device):
+    vae.eval()
+    off_mu_values = defaultdict(list)
+    on_mu_values = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            patient_id = metadata[i]['patientId']
+            mu_i = mu[i].cpu().numpy()
+            if metadata[i]['prepost'] == 'off':
+                off_mu_values[patient_id].append(mu_i)
+            else:
+                on_mu_values[patient_id].append(mu_i)
+
+    # Only include patients with both pre and post stride-level mus
+    common_patients = set(off_mu_values.keys()).intersection(on_mu_values.keys())
+    return {
+        pid: (off_mu_values[pid], on_mu_values[pid])
+        for pid in common_patients
+    }
 
 # Calculate the distance between on and off states to healthy control group
 def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict, normalized=True):
@@ -141,6 +168,26 @@ def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict, normalized=True):
             on_distance = uTraining.get_mahalanobis_distance(on_mu, healthy_mu)
         distances[patient_id] = (off_distance, on_distance)
 
+        delta_distances[patient_id] = off_distance - on_distance
+
+    return distances, delta_distances
+
+def calculate_average_stride_distance_to_healthy(healthy_mu, prepost_mu_dict, normalized=True):
+    distances = {}
+    delta_distances = {}
+
+    for patient_id, (off_mus, on_mus) in prepost_mu_dict.items():
+        if normalized:
+            off_dists = [uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu) for mu in off_mus]
+            on_dists = [uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu) for mu in on_mus]
+        else:
+            off_dists = [uTraining.get_mahalanobis_distance(mu, healthy_mu) for mu in off_mus]
+            on_dists = [uTraining.get_mahalanobis_distance(mu, healthy_mu) for mu in on_mus]
+
+        off_distance = np.mean(off_dists)
+        on_distance = np.mean(on_dists)
+
+        distances[patient_id] = (off_distance, on_distance)
         delta_distances[patient_id] = off_distance - on_distance
 
     return distances, delta_distances
@@ -667,7 +714,7 @@ def lasso_leave4out_cv(data_dict, alpha=0.1):
 #
 #     return y_true, y_pred
 
-def leave_one_out_linear_regression_and_plot(mu_dict, data_dict, title="LOSO Linear Regression Mu → UPDRS"):
+def leave_one_out_linear_regression_and_plot(mu_dict, data_dict, title="LOSO Linear Regression Mu → UPDRS", clip=False):
     patient_ids = np.array(list(data_dict.keys()))
 
     # Stack ON and OFF mus
@@ -711,6 +758,10 @@ def leave_one_out_linear_regression_and_plot(mu_dict, data_dict, title="LOSO Lin
 
         y_true = np.array(y_true)
         y_pred = np.array(y_pred)
+
+        # cap the predicted score at a min of 0
+        if clip:
+            y_pred = np.clip(y_pred, 0, None)
 
         # Now plot like your preferred style
         sns.regplot(x=y_true, y=y_pred, ax=axes[idx], scatter_kws={"s": 50},

@@ -10,6 +10,7 @@ from scipy.spatial.distance import mahalanobis
 import time
 import torch.nn.functional as F
 import gc
+import os
 
 
 # Define training loop function
@@ -322,7 +323,7 @@ def plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, 
     with torch.no_grad():
         for batch in train_loader:
             data_train = batch['features'].to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_train, use_reparam=False)
             all_data.append(data_train.cpu().numpy())
             all_recon.append(x_recon.cpu().numpy())
 
@@ -331,7 +332,7 @@ def plot_reconstruction(model, train_loader, val_loader, device, chosen_angles, 
 
         for batch in val_loader:
             data_val = batch['features'].to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_val, use_reparam=False)
             all_data_val.append(data_val.cpu().numpy())
             all_recon_val.append(x_recon.cpu().numpy())
 
@@ -420,7 +421,7 @@ def plot_distance_vs_gait_speed(model, train_loader, val_loader, device):
                  class_labels])  # Map 'healthy' to 0, 'osteoarthritis' to 1
 
             # Forward pass through the model
-            x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_train, use_reparam=False)
             train_mu_all.append(mu.cpu().numpy())
             train_actual_gs_all.append(
                 torch.tensor([m['gait_speed'] for m in metadata_train], dtype=torch.float32).cpu().numpy())
@@ -459,7 +460,7 @@ def plot_distance_vs_gait_speed(model, train_loader, val_loader, device):
                  class_labels])  # Map 'healthy' to 0, 'osteoarthritis' to 1
 
             # Forward pass through the model
-            x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_val, use_reparam=False)
             val_mu_all.append(mu.cpu().numpy())
             val_actual_gs_all.append(
                 torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).cpu().numpy())
@@ -557,7 +558,7 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
                 )
 
             # Forward pass through the model
-            x_recon, z, mu, log_var, pred_gait_speed = model(data_train)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_train, use_reparam=False)
             train_mu_all.append(mu.cpu().numpy())
             train_pred_gs_all.append(pred_gait_speed.cpu().numpy())
             train_actual_gs_all.append(
@@ -603,7 +604,7 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
                 )
 
             # Forward pass through the model
-            x_recon, z, mu, log_var, pred_gait_speed = model(data_val)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data_val, use_reparam=False)
             val_mu_all.append(mu.cpu().numpy())
             val_pred_gs_all.append(pred_gait_speed.cpu().numpy())
             val_actual_gs_all.append(
@@ -701,7 +702,7 @@ def plot_latent_space_all_disorders(model, data_loader, device, verbose=True):
                 class_labels = np.array([0 if tag == '[\'healthy\']' else 1 for tag in [m['subjectTags'] for m in metadata]])
 
             # Forward pass through the model
-            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data, use_reparam=False)
             mu_all.append(mu.cpu().numpy())
             labels_all.append(class_labels)
 
@@ -738,7 +739,7 @@ def get_peak_angle(model, data_loader, device, joint, verbose=False):
     with torch.no_grad():
         for batch in data_loader:
             data = batch['features'].float().to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data, use_reparam=False)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
             peak_angle = np.max(data[:, :, joint], axis=1)
@@ -778,7 +779,7 @@ def healthy_mu_values(vae, data_loader, device):
         features = features.to(device)
 
         with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
+            _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
             if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
@@ -795,7 +796,7 @@ def stroke_mu_values(vae, data_loader, device):
         features = features.to(device)
 
         with torch.no_grad():
-            _, _, mu, _, _ = vae(features)
+            _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
             if metadata[i]['subjectTags'] == '[\'Stroke\']':
@@ -826,16 +827,24 @@ def healthy_svd_values(components, data_loader, all_joints, desired_joints):
 
 
 
-# Define function to determine average number of standard deviations from the mean healthy mu value
-def get_mahalanobis_distance(patient_mu_value, healthy_mu_values):
-    # Compute the mean and covariance of the healthy mu values
-    healthy_mu_mean = np.mean(healthy_mu_values, axis=0)
-    cov_matrix = np.cov(healthy_mu_values, rowvar=False)
-
-    # Compute the inverse covariance matrix (handle singular case)
-    inv_cov = np.linalg.pinv(cov_matrix)
-
-    return mahalanobis(patient_mu_value.flatten(), healthy_mu_mean.flatten(), inv_cov)
+# # Define function to determine average number of standard deviations from the mean healthy mu value
+# def get_mahalanobis_distance(patient_mu_value, healthy_mu_values):
+#     # Compute the mean and covariance of the healthy mu values
+#     healthy_mu_mean = np.mean(healthy_mu_values, axis=0)
+#     cov_matrix = np.cov(healthy_mu_values, rowvar=False)
+#
+#     # save covariance matrix to file if it doesn't exist
+#     if not os.path.exists('healthy_cov_matrix_v02.npy'):
+#         # save covariance matrix to file
+#         np.save('healthy_cov_matrix_v02.npy', cov_matrix)
+#     # save mean to file if it doesn't exist
+#     if not os.path.exists('healthy_mean_mu_v02.npy'):
+#         np.save('healthy_mean_mu_v02.npy', healthy_mu_mean)
+#
+#     # Compute the inverse covariance matrix (handle singular case)
+#     inv_cov = np.linalg.pinv(cov_matrix)
+#
+#     return mahalanobis(patient_mu_value.flatten(), healthy_mu_mean.flatten(), inv_cov)
 
 def get_normalized_mahalanobis_distance(patient_mu_value, healthy_mu_values):
     """
@@ -846,7 +855,13 @@ def get_normalized_mahalanobis_distance(patient_mu_value, healthy_mu_values):
     # Compute the mean and covariance of the healthy mu values
     healthy_mu_mean = np.mean(healthy_mu_values, axis=0)
     cov_matrix = np.cov(healthy_mu_values, rowvar=False)
-
+    # save covariance matrix to file if it doesn't exist
+    # if not os.path.exists('healthy_cov_matrix_v02.npy'):
+        # save covariance matrix to file
+    # np.save('healthy_cov_matrix_v02.npy', cov_matrix)
+    # save mean to file if it doesn't exist
+    # if not os.path.exists('healthy_mean_mu_v02.npy'):
+    # np.save('healthy_mean_mu_v02.npy', healthy_mu_mean)
     # Invert the covariance matrix (pseudoinverse handles singularity)
     inv_cov = np.linalg.pinv(cov_matrix)
 
@@ -867,7 +882,7 @@ def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint
     with torch.no_grad():
         for batch in data_loader:
             data = batch['features'].float().to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data, use_reparam=False)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
             mae = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
@@ -875,7 +890,7 @@ def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint
 
         for batch in val_loader:
             data = batch['features'].float().to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data)
+            x_recon, z, mu, log_var, pred_gait_speed = model(data, use_reparam=False)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
             val = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)

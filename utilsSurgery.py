@@ -166,7 +166,7 @@ def predict_reconstruction(zTransistor, zOptim, vae, pre_avg_data, post_avg_data
                 post_avg = post_avg_data[patient_id].to(device)
 
                 with torch.no_grad():  # No gradient computation needed for the encoder
-                    _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0))  # Add batch dimension
+                    _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0), use_reparam=False)  # Add batch dimension
 
                 zTransistor.zero_grad()
                 mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
@@ -218,7 +218,7 @@ def evaluate_model(zTransistor, vae, pre_avg_data, post_avg_data, device):
             post_avg = post_avg_data[patient_id].to(device)
 
             with torch.no_grad():  # No gradient computation needed for the encoder
-                _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0))  # Add batch dimension
+                _, _, mu_pre, log_var_pre, _ = vae(pre_avg.unsqueeze(0), use_reparam=False)  # Add batch dimension
 
             mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
 
