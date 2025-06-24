@@ -87,8 +87,13 @@ def load_dataset(dataset_path, joint_names):
                 reshaped_features = masked_features.values.reshape(n_strides, 24, -1)
 
                 # Compute mask once
-                variance_per_joint = np.var(reshaped_features, axis=(0, 1))
-                mask = (variance_per_joint >= 1e-6).astype(np.float32)  # Convert to float tensor
+                # variance_per_joint = np.var(reshaped_features, axis=(0, 1))
+                # mask = (variance_per_joint >= 1e-6).astype(np.float32)  # Convert to float tensor
+
+                # instead of computing variance per joint, compute variance per stride
+                stride_variances = np.var(reshaped_features, axis=1)  # shape: (n_strides, n_joints)
+                zero_var_anywhere = np.any(stride_variances < 1e-6, axis=0)  # shape: (n_joints,)
+                mask = (~zero_var_anywhere).astype(np.float32)  # 1 = trustworthy joint, 0 = masked
 
                 patient_data[patient_id]["features"].append(reshaped_features)
                 patient_data[patient_id]["metadata"].append(metadata)
@@ -455,47 +460,61 @@ def load_normalization_params(filepath):
     params = torch.load(filepath)
     return params['mean'], params['std']
 
-def makeDatasetSubset(dataset_paths: List[str], joint_names: List[str],
-                      patient_ids_subset: List[str], batch_size: int = 64):
+def makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size=64):
     """
-    Create DataLoaders for a subset of patients across specified dataset paths.
+    Create train and validation DataLoaders using patient ID subsets.
 
     Args:
-        dataset_paths (list of str): List of directories containing subject folders.
-        joint_names (list of str): Joint angle names to retain.
-        patient_ids_subset (list of str): List of patient IDs to include.
-        batch_size (int): Batch size for the DataLoaders.
+        dataset_paths (list of str): Paths to patient folders.
+        joint_names (list of str): Joint names to include.
+        train_ids (list of str): Patient IDs for training set.
+        val_ids (list of str): Patient IDs for validation set.
+        batch_size (int): Batch size for DataLoaders.
 
     Returns:
-        train_loader, val_loader: Both using only the specified patient subset.
+        train_loader, val_loader
     """
-    all_features = []
-    all_metadata = []
-    all_masks = []
+    def collect_subset(ids):
+        features, metadata, masks = [], [], []
+        for dataset_path in dataset_paths:
+            patient_data = load_dataset(dataset_path, joint_names)
+            for pid in ids:
+                if pid in patient_data:
+                    data = patient_data[pid]
+                    features.append(data["features"])
+                    metadata.append(data["metadata"])
+                    masks.append(data["mask"])
+        if not metadata:
+            raise ValueError("No matching patient data found.")
+        full_metadata = pd.concat(metadata, ignore_index=True)
+        return CustomDataset(features, full_metadata, masks)
 
-    for dataset_path in dataset_paths:
-        # Load all patients in the dataset
-        print(f"Loading dataset from {dataset_path}...")
-        patient_data = load_dataset(dataset_path, joint_names)
+    # Build train and val datasets
+    train_dataset = collect_subset(train_ids)
+    val_dataset = collect_subset(val_ids)
 
-        # Filter to only those in the current fold
-        for pid in patient_ids_subset:
-            if pid not in patient_data:
-                continue  # Some patients may not exist in every dataset
+    # Build samplers (weighted by patient stride counts)
+    train_patient_ids = train_dataset.metadata['patientId'].values
+    unique_ids, counts = np.unique(train_patient_ids, return_counts=True)
+    weights_by_patient = {pid: 1.0 / count for pid, count in zip(unique_ids, counts)}
+    sample_weights = [weights_by_patient[pid] for pid in train_patient_ids]
 
-            patient = patient_data[pid]
-            all_features.append(patient["features"])
-            all_metadata.append(patient["metadata"])
-            all_masks.append(patient["mask"])
+    train_sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
 
-    if not all_metadata:
-        raise ValueError("No matching patient data found in dataset paths.")
+    # Dataloaders
+    train_loader = DataLoader(train_dataset,
+                              batch_size=batch_size,
+                              sampler=train_sampler,
+                              collate_fn=custom_collate_fn,
+                              pin_memory=True)
 
-    full_metadata = pd.concat(all_metadata, ignore_index=True)
-    full_data = (all_features, full_metadata, all_masks)
+    val_loader = DataLoader(val_dataset,
+                            batch_size=batch_size,
+                            shuffle=False,
+                            collate_fn=custom_collate_fn,
+                            pin_memory=True)
 
-    # For fine-tuning, train and val can be the same unless using LOSO or internal splits
-    return create_dataloaders(full_data, full_data, batch_size=batch_size)
+    return train_loader, val_loader
 
 def makeDataset_no_split_multiple(dataset_paths, joint_names, batch_size=64):
     """
@@ -531,3 +550,137 @@ def makeDataset_no_split_multiple(dataset_paths, joint_names, batch_size=64):
     return full_loader
 
 
+def filter_baselineOG_trials_no_json(patient_data, trc_folder):
+    """
+    Filters each patient's data to keep only trials whose original .trc name contained 'baseline_OG'.
+    This assumes trials were assigned in alphabetical order as in MATLAB's `dir()`.
+
+    Args:
+        patient_data (dict): patient data from load_dataset
+        dataset_path (str): base path containing subject folders
+
+    Returns:
+        dict: filtered patient_data
+    """
+    filtered_data = {}
+
+    for pid, data in patient_data.items():
+        if pid.startswith('GaitRetraining_'):
+            original_pid = pid.replace('GaitRetraining_', '', 1)
+        else:
+            original_pid = pid  # fallback if already correct
+        subject_folder = Path(trc_folder) / original_pid
+
+        # Get all rotated .trc files sorted alphabetically (mimics MATLAB's dir behavior)
+        all_trc_files = sorted(subject_folder.glob('rotated*.trc'))
+
+        # Identify indices where the original filename contained 'baseline_OG'
+        keep_trial_indices = [
+            i for i, path in enumerate(all_trc_files)
+            if 'baseline_OG' in path.name
+        ]
+
+        if not keep_trial_indices:
+            continue  # No baseline_OG trials found for this subject
+
+        # Determine how many strides came from each trial based on the metadata
+        trial_stride_counts = data["metadata"]['trial'].value_counts().to_dict()
+
+        # Build a map from trial index to stride indices in the flattened arrays
+        trial_to_indices = {}
+        stride_counter = 0
+
+        for trial_idx in range(len(all_trc_files)):
+            trial_name = f"trial{trial_idx + 1}_segment_0_ik"
+            n_strides = trial_stride_counts.get(trial_name, 0)
+            trial_to_indices[trial_name] = (stride_counter, stride_counter + n_strides)
+            stride_counter += n_strides
+
+        # Collect all row indices corresponding to 'baseline_OG' trials
+        selected_rows = []
+        for trial_idx in keep_trial_indices:
+            trial_name = f"trial{trial_idx + 1}_segment_0_ik"
+            if trial_name in trial_to_indices:
+                start, end = trial_to_indices[trial_name]
+                selected_rows.extend(range(start, end))
+
+        if not selected_rows:
+            continue  # No matching strides for the patient
+
+        # Apply filtering
+        filtered_patient = {
+            "features": data["features"][selected_rows],
+            "metadata": data["metadata"].iloc[selected_rows].reset_index(drop=True),
+            "mask": data["mask"]
+        }
+
+        filtered_data[pid] = filtered_patient
+
+    return filtered_data
+
+
+def makeDataset_filtered_KOA(dataset_paths, joint_names, trc_path, batch_size=64, split_ratio=.70, multiple_split_ratios=None):
+    all_train_features = []
+    all_train_metadata = []
+    all_train_masks = []
+
+    all_val_features = []
+    all_val_metadata = []
+    all_val_masks = []
+
+    if multiple_split_ratios is not None:
+        assert len(multiple_split_ratios) == len(dataset_paths), "Length of split ratios must match the number of datasets."
+
+    for i, dataset_path in enumerate(dataset_paths):
+        # Load the dataset
+        print(f"Loading dataset from {dataset_path}...")
+        patient_data = load_dataset(dataset_path, joint_names)
+        patient_data = filter_baselineOG_trials_no_json(patient_data, trc_path)
+
+        current_split_ratio = multiple_split_ratios[i] if multiple_split_ratios is not None else split_ratio
+
+        # Split the dataset into train, validation, and test sets
+        print("Splitting dataset into train, validation, and test sets...")
+        train_data, val_data = split_dataset(patient_data, current_split_ratio)
+
+        # Separate features and metadata
+        train_features, train_metadata, train_masks = train_data
+        val_features, val_metadata, val_masks = val_data
+
+        all_train_features.extend(train_features)
+        all_train_metadata.append(train_metadata)  # Keep DataFrame intact
+        all_train_masks.extend(train_masks)
+
+        all_val_features.extend(val_features)
+        all_val_metadata.append(val_metadata)
+        all_val_masks.extend(val_masks)
+
+    # Concatenate metadata at the end
+    final_train_metadata = pd.concat(all_train_metadata, ignore_index=True)
+    final_val_metadata = pd.concat(all_val_metadata, ignore_index=True)
+
+    # Combine features and metadata for loaders
+    final_train_data = (all_train_features, final_train_metadata, all_train_masks)
+    final_val_data = (all_val_features, final_val_metadata, all_val_masks)
+
+    # Create dataloaders
+    print("Creating DataLoaders...")
+    train_loader, val_loader = create_dataloaders(final_train_data, final_val_data, batch_size)
+
+    print("Data loading complete!")
+
+    # Number of samples in each split
+    print()
+    print(f"Train samples: {len(train_loader.dataset)}")
+    print(f"Validation samples: {len(val_loader.dataset)}")
+    print(f"Total samples: {len(train_loader.dataset) + len(val_loader.dataset)}")
+    print()
+
+    # Number of unique patients in each split
+    unique_patients_train = len(train_loader.dataset.metadata['patientId'].unique())
+    unique_patients_val = len(val_loader.dataset.metadata['patientId'].unique())
+
+    print(f"Unique patients in train set: {unique_patients_train}")
+    print(f"Unique patients in validation set: {unique_patients_val}")
+    print(f"Total unique patients: {unique_patients_train + unique_patients_val}")
+    return train_loader, val_loader

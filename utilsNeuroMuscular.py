@@ -8,11 +8,14 @@ import torch
 import numpy as np
 import torch.nn.functional as F
 from sklearn.linear_model import LinearRegression
-from sklearn.metrics import r2_score, confusion_matrix, classification_report
+from sklearn.metrics import r2_score, confusion_matrix, classification_report, balanced_accuracy_score
 from sklearn.preprocessing import PolynomialFeatures
 from sklearn.model_selection import StratifiedKFold
 from sklearn.svm import SVC
 from scipy.stats import pearsonr
+import copy
+from utilsUniversalDatasets import makeSubsetLoaders
+import os
 
 
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
@@ -378,7 +381,7 @@ def plot_TFT_vs_distances_nonLinear(healthy_dict, FSHD_dict, DM_dict, path_to_me
 
     plt.show()
 
-def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_title=None):
+def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_title=None, return_balanced_acc=True):
     """
     Perform 5-fold cross-validation using SVM on the given feature key.
 
@@ -429,14 +432,137 @@ def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_
     plt.show()
 
     # Classification report
-    report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
-    acc = report['accuracy']
-    f1_weighted = report['weighted avg']['f1-score']
+    if return_balanced_acc:
+        score = balanced_accuracy_score(all_y_true, all_y_pred)
+        return score, None  # second value is None since you're not using F1
+    else:
+        report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
+        acc = report['accuracy']
+        f1_weighted = report['weighted avg']['f1-score']
+        return acc, f1_weighted
 
-    print(f"\n{plot_title or feature_key} Classification Report:")
-    print(classification_report(all_y_true, all_y_pred, target_names=class_names))
+def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
+                               dataset_paths, joint_names,
+                               vae, classifier, device,
+                               numJoints, time_steps, num_epochs,
+                               scale_cache, save_base_path, batch_size,
+                               val_loader_OpenCap,
+                               feature_key='mu', delta=1,
+                               use_class_loss=False,
+                               return_balanced_acc=True,
+                               class_mapping=None):
+    """
+    Fine-tunes a VAE+classifier per fold and evaluates a new SVM in the updated latent space (mu).
+    """
 
-    return acc, f1_weighted
+    X_all, y_all, ids_all = [], [], []
+
+    for label_str, subj_dict in subject_dicts:
+        for pid, sample in subj_dict.items():
+            X_all.append(sample[feature_key])
+            y_all.append(label_map[label_str])
+            ids_all.append(pid)
+
+    X_all, y_all, ids_all = np.array(X_all), np.array(y_all), np.array(ids_all)
+
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    all_y_true, all_y_pred = [], []
+
+    for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_all, y_all)):
+        print(f"\n=== Fold {fold_idx + 1} ===")
+
+        train_ids = ids_all[train_idx].tolist()
+        val_ids = ids_all[val_idx].tolist()
+
+        # Fine-tune VAE
+        vae_copy = copy.deepcopy(vae)
+        classifier_copy = copy.deepcopy(classifier)
+
+        train_loader, val_loader = makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size)
+
+
+        save_path = f"{save_base_path}_fold{fold_idx + 1}.pth"
+        # load the vae with the save_path if it exists for this fold
+        if os.path.exists(save_path):
+            print(f"Loading existing model from {save_path}")
+            vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
+        else:
+            print(f"Training new model for fold {fold_idx + 1}")
+
+            uTraining.fine_tune_vae_save_best(
+                vae_copy, classifier_copy, train_loader, val_loader,
+                device, numJoints, time_steps, num_epochs,
+                scale_cache, save_path, delta, use_class_loss=use_class_loss,
+                class_mapping=class_mapping
+            )
+
+        # Extract mu from fine-tuned model
+        healthy_mu_FT, FSHD_mu_FT, DM_mu_FT = get_NM_mu_values(
+            vae_copy, val_loader, val_loader_OpenCap, device, add_meta=None
+        )
+
+        # Create updated subject_dicts for this fold
+        if 'Healthy' in class_names:
+            subject_dicts_FT = [
+                ('Healthy', healthy_mu_FT),
+                ('FSHD', FSHD_mu_FT),
+                ('DM', DM_mu_FT)
+            ]
+        else:
+            subject_dicts_FT = [
+                ('FSHD', FSHD_mu_FT),
+                ('DM', DM_mu_FT)
+            ]
+
+        # Build new dataset for SVM from current validation patients only
+        X, y = [], []
+
+        for label_str, subj_dict in subject_dicts_FT:
+            for sample in subj_dict.values():
+                X.append(sample[feature_key])
+                y.append(label_map[label_str])
+
+        X = np.array(X)
+        y = np.array(y)
+
+        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        all_y_true, all_y_pred = [], []
+
+        for train_index, test_index in skf.split(X, y):
+            X_train, X_test = X[train_index], X[test_index]
+            y_train, y_test = y[train_index], y[test_index]
+
+            clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
+            clf.fit(X_train, y_train)
+            y_pred = clf.predict(X_test)
+
+            all_y_true.extend(y_test)
+            all_y_pred.extend(y_pred)
+
+
+    # SVM evaluation
+    cm = confusion_matrix(all_y_true, all_y_pred)
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=class_names, yticklabels=class_names)
+    plt.xlabel('Predicted')
+    plt.ylabel('True')
+    plt.title(f'Fine-Tuned Latent Space SVM (mu)')
+    sns.despine(trim=True)
+    plt.tight_layout()
+    plt.show()
+
+    # Classification report
+    if return_balanced_acc:
+        score = balanced_accuracy_score(all_y_true, all_y_pred)
+        return score, None  # second value is None since you're not using F1
+    else:
+        report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
+        acc = report['accuracy']
+        f1_weighted = report['weighted avg']['f1-score']
+        return acc, f1_weighted
+
 
 
 def get_NM_mu_strides(vae, NM_loader, healthy_loader, device, add_meta=None):

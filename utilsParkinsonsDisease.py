@@ -640,6 +640,86 @@ def plot_both_on_off_distance_vs_updrs(patient_dict, title="On- and Off-Distance
     plt.tight_layout()
     plt.show()
 
+from statsmodels.miscmodels.ordinal_model import OrderedModel
+
+def plot_both_on_off_distance_vs_updrs_olr(patient_dict, title="On- and Off-Distance to Healthy vs. UPDRS"):
+    data = {
+        "Distance to Healthy": [patient_dict[pid][0][0][0] for pid in patient_dict] + [patient_dict[pid][0][0][1] for pid in patient_dict],
+        "UPDRS-II - walking": [patient_dict[pid][1] for pid in patient_dict] + [patient_dict[pid][2] for pid in patient_dict],
+        "UPDRS-III - walking": [patient_dict[pid][3] for pid in patient_dict] + [patient_dict[pid][4] for pid in patient_dict],
+        "UPDRS-II": [patient_dict[pid][5] for pid in patient_dict] + [patient_dict[pid][6] for pid in patient_dict],
+        "UPDRS-III": [patient_dict[pid][7] for pid in patient_dict] + [patient_dict[pid][8] for pid in patient_dict]
+    }
+    df = pd.DataFrame(data)
+
+    updrs_categories = [
+        "UPDRS-II",
+        "UPDRS-III",
+        "UPDRS-II - walking",
+        "UPDRS-III - walking"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        ax = axes[i]
+        # Prepare data
+        df_sub = df[[category, "Distance to Healthy"]].dropna()
+        df_sub["score"] = df_sub[category].astype(int)
+        df_sub["distance"] = df_sub["Distance to Healthy"]
+
+        # X and Y limits based on data only
+        x_min, x_max = df_sub["distance"].min(), df_sub["distance"].max()
+        y_min, y_max = df_sub["score"].min(), df_sub["score"].max()
+
+        # Fit ordinal logistic regression (proportional odds)
+        model = OrderedModel(
+            df_sub["score"],
+            df_sub[["distance"]],
+            distr="logit"
+        )
+        result = model.fit(method="bfgs", disp=False)
+
+        # Predict probabilities for each possible score across the distance range
+        distance_range = np.linspace(x_min, x_max, 200)
+        pred_df = pd.DataFrame({"distance": distance_range})
+        pred_probs = result.predict(pred_df)
+
+        # Plot: probability curves for each score (faint)
+        color_palette = sns.color_palette("crest", n_colors=pred_probs.shape[1])
+        for j in range(pred_probs.shape[1]):
+            ax.plot(
+                distance_range, pred_probs.iloc[:, j]*y_max,  # scale to same y-range
+                label=f"Score {j}" if i == 0 else None,
+                lw=1.2, color=color_palette[j], alpha=0.5, zorder=1
+            )
+
+        # Plot: expected value (bold line)
+        expected = (pred_probs * np.arange(pred_probs.shape[1])).sum(axis=1)
+        ax.plot(distance_range, expected, color="black", lw=2.5, label="Expected UPDRS", zorder=2)
+
+        # Overlay: jittered data
+        sns.stripplot(
+            x=df_sub["distance"], y=df_sub["score"],
+            size=6, color='grey', alpha=0.35, jitter=0.15, ax=ax, zorder=3
+        )
+
+        # Set axis limits for both raw and model outputs
+        ax.set_xlim(x_min, x_max)
+        ax.set_ylim(y_min - 0.3, y_max + 0.3)
+
+        ax.set_xlabel("Distance to Healthy")
+        ax.set_ylabel("UPDRS Score / Probability")
+        ax.set_title(f"{category} vs. Distance (Ordinal Logistic)")
+        if i == 0:
+            ax.legend(title="UPDRS Score", loc="upper left", frameon=True)
+        else:
+            ax.get_legend().remove()
+
+    plt.suptitle(title, fontsize=18, weight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    plt.show()
 
 def lasso_leave4out_cv(data_dict, alpha=0.1):
     """

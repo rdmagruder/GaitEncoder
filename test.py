@@ -1,6 +1,6 @@
 # %% Imports
-
-from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_with_subtalar_override, makeDataset_noWeighting
+from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_with_subtalar_override, \
+    makeDataset_noWeighting, makeDataset_filtered_KOA
 import utilsModels as uModels
 import torch
 import utilsTraining as uTraining
@@ -19,6 +19,13 @@ from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
 import pandas as pd
 from scipy.stats import pearsonr
 import os
+import random
+
+seed = 42
+random.seed(seed)
+np.random.seed(seed)
+torch.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
 
 # Set device
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -40,18 +47,17 @@ all_angles = ['time',
               'lumbar_extension', 'lumbar_bending', 'lumbar_rotation',
               'arm_add_ips', 'arm_flex_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips',
               'arm_add_contra', 'arm_flex_contra', 'arm_rot_contra', 'elbow_flex_contra', 'pro_sup_contra']
-whole_body_angles = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', #'subtalar_angle_ips',
-                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', #'subtalar_angle_contra',
-                 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
-                 'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
-                 'elbow_flex_contra', 'pro_sup_contra'] # does not have subtalar and MTP
-whole_body_angles_with_subtalar = ['time', 'pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-                 'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips',
-                 'hip_flexion_contra', 'hip_adduction_contra',  'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
-                 'lumbar_extension', 'lumbar_bending', 'lumbar_rotation', 'arm_flex_ips',
-                 'arm_add_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips', 'arm_flex_contra', 'arm_add_contra', 'arm_rot_contra',
-                 'elbow_flex_contra', 'pro_sup_contra'] # should be the same as all_angles
+all_angles_no_ankle = ['time',
+              'pelvis_tilt', 'pelvis_list', 'pelvis_rotation',
+              'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+              'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips',
+              'knee_angle_ips', 'ankle_angle_ips',
+              'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra',
+              'knee_angle_contra', 'ankle_angle_contra',
+              'lumbar_extension', 'lumbar_bending', 'lumbar_rotation',
+              'arm_add_ips', 'arm_flex_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips',
+              'arm_add_contra', 'arm_flex_contra', 'arm_rot_contra', 'elbow_flex_contra', 'pro_sup_contra']
+
 lower_body_angles = ['pelvis_tilt', 'pelvis_list', 'pelvis_rotation', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
                     'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips', 'knee_angle_ips', 'ankle_angle_ips',
                     'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra', 'knee_angle_contra', 'ankle_angle_contra'] # does not have subtalar and MTP
@@ -137,6 +143,12 @@ loader_parkinson = makeDataset_no_split(PD_dataset, analysis_angles)
 input_dim = numJoints * time_steps
 print()
 
+
+# import Path
+from pathlib import Path
+trc_path = r"C:\Users\MoBL2\DATA\OA_GaitRetraining"
+train_loader_KOA_filtered, val_loader_KOA_filtered = makeDataset_filtered_KOA(KOA_datasets, analysis_angles, trc_path, batch_size=batch_size)
+
 # %% Calcualte the normalization params using the healthy dataset
 mean, std = compute_normalization_with_subtalar_override(train_loader_healthy_noWeighting, train_loader_OpenCap_noWeighting, all_angles)
 mean = mean.to(device)
@@ -151,22 +163,22 @@ std[std == 0] = 1e-6
 # np.save("std.npy", std.cpu().numpy())
 
 # %% Define the model
-hidden_layers = [256, 64] # hidden layers for encoder and decoder
-z_dims = 20 # setting to 20 for RM ASB analysis
+hidden_layers = [256, 128] # hidden layers for encoder and decoder
+z_dims = 16 # setting to 20 for RM ASB analysis
 dropout = .1
 joint_masks = 0
-timepoint_masks = 0 # percentage of timepoints to mask
-alpha = 4 # weight for the reconstruction loss
+timepoint_masks = 0.1 # percentage of timepoints to mask
+alpha = 8 # weight for the reconstruction loss
 beta = 1 # weight for the KL divergence
-gamma = 2 # weight for the gait speed loss
+gamma = 4 # weight for the gait speed loss
 loss_type = "MAE"
 scale_cache = alpha, beta, gamma, loss_type
 c_gs = 1
 use_regression = True
 
 
-num_epochs = 1000
-learning_rate = 5e-5
+num_epochs = 400
+learning_rate = 3e-5
 weight_decay = 1e-6
 zTrans_epochs = 64
 
@@ -174,16 +186,18 @@ zTrans_epochs = 64
 surgical_hidden_layers = [64]
 
 
-# # Transformer parameters
-# Transformer_dims = 32
-# num_heads = 4
-# Transformer_layers = 2
+# Transformer parameters
+Transformer_dims = 32
+num_heads = 2
+Transformer_layers = 2
 
-# savepath = "final_vae_model_path.pth" # THIS IS THE FINAL ANALYSIS MODEL
-savepath = "final_vae_model_path_v02.pth" # THIS IS TRAINED ON ALL DATASETS
-# GOOD
+# learning rate = 5e-5
 
-# savepath = "Final_VAE_noRegression_epoch1000_25664_mu20.pth" # Wrong architecture layer order and reparam was always true
+savepath = "saved_models_finegrain/vae_model_ve113tap.pth" # mu16 [256, 128]
+
+
+# Starting with _3, learning rate is now 7e-5
+
 
 normalization_params = (mean, std)
 
@@ -223,15 +237,15 @@ print()
 #
 # print()
 # %% Plot the reconstruction of the model for all angles
-# uTraining.plot_reconstruction(model, train_loader_HOA, val_loader_HOA, device, all_angles, len(all_angles))
-# uTraining.plot_reconstruction(model, train_loader_healthy_noWeighting, train_loader, device, all_angles, len(all_angles))
-# # %% Print reconstructions
-# print("All subjects Reconstruction MAE")
-# train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader_noWeighting, val_loader_noOpenCap, device, all_angles, analysis_angles)
-# print()
-# print("Healthy subjects Reconstruction MAE")
-# train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy_noWeighting, val_loader_healthy_noOpenCap, device, all_angles, analysis_angles)
-# print()
+uTraining.plot_reconstruction(model, train_loader_healthy_noWeighting, val_loader_healthy_noOpenCap, device, all_angles, len(all_angles))
+uTraining.plot_reconstruction(model, train_loader_KOA, val_loader_KOA, device, all_angles, len(all_angles))
+# %% Print reconstructions
+print("All subjects Reconstruction MAE")
+train_MAE, val_MAE = uTraining.print_joint_reconstruction_mae_list(model, train_loader_noWeighting, val_loader_noOpenCap, device, all_angles, analysis_angles)
+print()
+print("Healthy subjects Reconstruction MAE")
+train_MAE_healthy, val_MAE_healthy = uTraining.print_joint_reconstruction_mae_list(model, train_loader_healthy_noWeighting, val_loader_healthy_noOpenCap, device, all_angles, analysis_angles)
+print()
 # print("Parkinson's subjects Reconstruction MAE")
 # train_MAE_parkinson, val_MAE_parkinson = uTraining.print_joint_reconstruction_mae_list(model, loader_parkinson, loader_parkinson, device, all_angles, analysis_angles)
 # print()
@@ -244,13 +258,14 @@ print()
 
 # # %% Save a random stride of the dataloader
 #
+# %%
 # randomStridePath = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride.mot"
 # randomStridePath_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride_recon.mot"
 #
 # filter_stride = False
 #
-# # stride_printing_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\stride_printing"
-# stride_printing_dataset = NM_dataset
+# stride_printing_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\stride_printing"
+# # stride_printing_dataset = NM_dataset
 # stride_printing_loader = makeDataset_no_split(stride_printing_dataset, analysis_angles)
 #
 # mu = save_random_stride(model, stride_printing_loader, all_angles, randomStridePath, randomStridePath_recon, device, from_all_batches=True, filter=filter_stride)
@@ -280,10 +295,10 @@ print()
 uTraining.plot_linear_fit(model, train_loader, val_loader_noOpenCap, device, subjectTags=True)
 #
 #
-# # # %% UMAP Visualization
-# # uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
-# training_mus, training_labels = uTraining.plot_latent_space_all_disorders(model, train_loader, device)
-# uTraining.plot_latent_space_all_disorders(model, val_loader_noOpenCap, device)
+# # %% UMAP Visualization
+# uTraining.plot_latent_space(val_mu_all, val_labels_all, title="Latent Space UMAP Projection: Neuromuscular Disorders")
+training_mus, training_labels = uTraining.plot_latent_space_all_disorders(model, train_loader, device)
+uTraining.plot_latent_space_all_disorders(model, val_loader_noOpenCap, device)
 #
 # # Save the mus and labels to a csv file
 # import pandas as pd
@@ -360,10 +375,11 @@ plt.ylabel("Frequency")
 plt.title("Distance of Healthy Subjects")
 plt.show()
 
-from scipy.stats import chi2
-d = 20  # latent dimension
-threshold = chi2.ppf(0.95, df=d) / d
-print(f"Threshold: {threshold:.2f}")
+threshold2 = np.percentile(distances, 95)
+print(f"Threshold: {threshold2:.2f}")
+
+threshold1 = np.percentile(distances, 75)
+
 
 # also make a histogram for the stroke mus
 plt.figure(figsize=(10, 6))
@@ -371,7 +387,60 @@ sns.histplot([mu['distance'] for mu in stroke_mus], bins=30, kde=True)
 plt.xlabel("Distance")
 plt.ylabel("Frequency")
 plt.title("Distance of Stroke Subjects")
-plt.axvline(threshold, color='r', linestyle='--')
+plt.axvline(threshold2, color='r', linestyle='--')
+plt.show()
+
+# %%
+healthy_mus = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
+unimpaired_mus = uTraining.get_mu_values(model, val_loader_healthy_noOpenCap, device)
+opencap_mus = uTraining.get_mu_values(model, val_loader_OpenCap, device)
+PD_mus = uTraining.get_mu_values(model, loader_parkinson, device)
+PD_on_mus = uTraining.get_mu_values(model, loader_parkinson, device, prepost='on')
+PD_off_mus = uTraining.get_mu_values(model, loader_parkinson, device, prepost='off')
+HOA_mus = uTraining.get_mu_values(model, val_loader_HOA, device)
+stroke_mus = uTraining.get_mu_values(model, val_loader_stroke, device)
+FSHD_mus = uTraining.get_mu_values(model, loader_NM, device, '[\'FSHD\']')
+DM_mus = uTraining.get_mu_values(model, loader_NM, device, '[\'DM\']')
+KOA_mus = uTraining.get_mu_values(model, val_loader_KOA_filtered, device)
+
+# Compute normalized distances and label them by condition
+def compute_distances(mu_array, healthy_mus, condition_name):
+    distances = [
+        uTraining.get_normalized_mahalanobis_distance(mu, healthy_mus)
+        for mu in mu_array
+    ]
+    return pd.DataFrame({'distance': distances, 'condition': condition_name})
+
+# Collect all distance distributions
+dfs = []
+dfs.append(compute_distances(opencap_mus, healthy_mus, 'Unimpaired'))
+dfs.append(compute_distances(PD_mus, healthy_mus, 'PD'))
+# dfs.append(compute_distances(PD_on_mus, healthy_mus, 'PD On'))
+# dfs.append(compute_distances(PD_off_mus, healthy_mus, 'PD Off'))
+dfs.append(compute_distances(HOA_mus, healthy_mus, 'HOA'))
+dfs.append(compute_distances(stroke_mus, healthy_mus, 'Stroke'))
+dfs.append(compute_distances(FSHD_mus, healthy_mus, 'FSHD'))
+dfs.append(compute_distances(DM_mus, healthy_mus, 'DM'))
+dfs.append(compute_distances(KOA_mus, healthy_mus, 'KOA'))
+
+# Combine into a single DataFrame
+all_distances_df = pd.concat(dfs, ignore_index=True)
+
+# Plot KDE curves
+plt.figure(figsize=(12, 6))
+ax = sns.kdeplot(data=all_distances_df, x='distance', hue='condition', common_norm=False, linewidth=2)
+
+# Add 95% Mahalanobis threshold line
+ax.axvspan(threshold1, threshold2, color='gray', alpha=0.4, label='Potentially Impaired')
+
+
+# Labels and formatting
+plt.xlabel("Normalized Mahalanobis Distance")
+plt.ylabel("Density")
+plt.title("Mahalanobis Distance Distribution by Condition")
+
+sns.despine(trim=True)
+plt.tight_layout()
 plt.show()
 
 
@@ -390,7 +459,7 @@ surgical_val_rmse, surgical_val_mae = uSurgery.compute_rmse(val_loader_surgery, 
 # %% Train a surgical predictor
 
 # Define the Transistor model
-zTransistor_path = r"Final_VAE_zTransistor_v02.pth"
+zTransistor_path = r"Final_zTransistor.pth"
 zTransistor = uModels.Z_to_Zprime(z_dims, hidden_layers=surgical_hidden_layers, dropout=0.1).to(device)
 zTransistor_optimizer = torch.optim.Adam(zTransistor.parameters(), lr=1e-3)
 if os.path.exists(zTransistor_path):
@@ -484,23 +553,23 @@ print()
 # print("Statistical Testing for Validation Set:")
 # uSurgery.compute_stats(surgical_val_rmse, z_rmse_val_surgery, z_rmse_val, dataset_tag="Validation")
 # print()
-
-# %% Saving a random stride of surgical effect and reconstruction
-# savePath_post = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\true_post.mot"
-# savePath_post_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\predicted_recon.mot"
-# savePath_surgical = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\gen_surgical_effect.mot"
-# uSurgery.save_random_post_stride(surgical_effect, surgical_train_avg_pre, surgical_train_avg_post, savePath_post, savePath_surgical, savePath_post_recon, model, zTransistor, all_angles[:-6], device)
-
-# # %% Parkinsons Classification
 #
-# mu_dict, prepost_dict = uPD.get_mu_values(model, loader_parkinson, device)
-
-# %% Visualize with UMAP
-# uTraining.plot_latent_space(all_mu_values, true_labels, title="Latent Space UMAP Projection: Training True Class")
-# uTraining.plot_latent_space(all_mu_values_val, true_labels_val, title="Latent Space UMAP Projection: Validation True Class")
-# uTraining.plot_latent_space(all_mu_values, predicted_labels, title="Latent Space UMAP Projection: Training Pred Class")
-# uTraining.plot_latent_space(all_mu_values_val, predicted_labels_val, title="Latent Space UMAP Projection: Validation Pred Class")
-
+# # # %% Saving a random stride of surgical effect and reconstruction
+# # # savePath_post = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\true_post.mot"
+# # # savePath_post_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\predicted_recon.mot"
+# # # savePath_surgical = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\gen_surgical_effect.mot"
+# # # uSurgery.save_random_post_stride(surgical_effect, surgical_train_avg_pre, surgical_train_avg_post, savePath_post, savePath_surgical, savePath_post_recon, model, zTransistor, all_angles[:-6], device)
+# #
+# # # # %% Parkinsons Classification
+# # #
+# # # mu_dict, prepost_dict = uPD.get_mu_values(model, loader_parkinson, device)
+# #
+# # # %% Visualize with UMAP
+# # # uTraining.plot_latent_space(all_mu_values, true_labels, title="Latent Space UMAP Projection: Training True Class")
+# # # uTraining.plot_latent_space(all_mu_values_val, true_labels_val, title="Latent Space UMAP Projection: Validation True Class")
+# # # uTraining.plot_latent_space(all_mu_values, predicted_labels, title="Latent Space UMAP Projection: Training Pred Class")
+# # # uTraining.plot_latent_space(all_mu_values_val, predicted_labels_val, title="Latent Space UMAP Projection: Validation Pred Class")
+# #
 # %% compute on/off distance
 parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
 healthy_mu_values = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
@@ -518,7 +587,7 @@ PD_dict_seperate = uPD.add_metadata_separate_updrs(distances, parkinsons_metadat
 gait_speeds = uPD.get_prepost_gait_speeds(loader_parkinson, device)
 
 uPD.plot_all_gait_speed_vs_updrs(PD_dict_seperate, gait_speeds)
-
+#
 # %%
 # uPD.plot_distance_vs_UPDRS(PD_dict)
 #
@@ -551,6 +620,8 @@ uPD.plot_off_distance_vs_updrs(PD_dict_avg_seperate)
 uPD.plot_on_distance_vs_updrs(PD_dict_avg_seperate)
 uPD.plot_both_on_off_distance_vs_updrs(PD_dict_avg_seperate)
 uPD.leave_one_out_linear_regression_and_plot(prepost_mu_values, PD_dict_seperate)
+
+# uPD.plot_both_on_off_distance_vs_updrs_olr(PD_dict_avg_seperate)
 
 
 
@@ -585,9 +656,9 @@ ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy_noWeigh
 # FSHD_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu)
 # DM_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu)
 #
-components, _ = uGDI.get_top_eigenvectors(train_loader_healthy, all_angles, analysis_angles, num_vectors=z_dims)
-healthy_svd_avg, FSHD_svd_avg, DM_svd_avg = uNM.get_NM_svd_values(components, loader_NM, val_loader_OpenCap, all_angles, analysis_angles)
-ALL_healthy_svd = uTraining.healthy_svd_values(components, train_loader_healthy, all_angles, analysis_angles)
+components, _ = uGDI.get_top_eigenvectors(train_loader_healthy_noWeighting, all_angles, all_angles_no_ankle, num_vectors=z_dims)
+healthy_svd_avg, FSHD_svd_avg, DM_svd_avg = uNM.get_NM_svd_values(components, loader_NM, val_loader_OpenCap, all_angles, all_angles_no_ankle)
+ALL_healthy_svd = uTraining.healthy_svd_values(components, train_loader_healthy, all_angles, all_angles_no_ankle)
 #
 # healthy_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, healthy_svd_avg)
 # FSHD_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, FSHD_svd_avg)
@@ -660,24 +731,24 @@ def combine_distance_dicts(distance_dicts, labels):
 # %% Redoing this with averaging distance not mu
 # Calculate distances
 healthy_mus, FSHD_mus, DM_mus = uNM.get_NM_mu_strides(model, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
-healthy_svds, FSHD_svds, DM_svds = uNM.get_NM_svd_strides(components, loader_NM, val_loader_OpenCap, all_angles, analysis_angles)
+# healthy_svds, FSHD_svds, DM_svds = uNM.get_NM_svd_strides(components, loader_NM, val_loader_OpenCap, all_angles, all_angles_no_ankle)
 
 healthy_distance_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu, healthy_mus)
 FSHD_distance_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu, FSHD_mus)
 DM_distance_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu, DM_mus)
 
-healthy_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, healthy_svds)
-FSHD_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, FSHD_svds)
-DM_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, DM_svds)
+# healthy_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, healthy_svds)
+# FSHD_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, FSHD_svds)
+# DM_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, DM_svds)
 
 fig = uNM.plot_NM_vs_metric(healthy_distance_avg, FSHD_distance_avg, DM_distance_avg, NM_file_path, metric="Deviation from Mean Unimpaired")
-fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
-uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Gait Speed", method="Gait Speed")
-uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="TFT TUG", method="TFT")
+# fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
+# uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Gait Speed", method="Gait Speed")
+# uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="TFT TUG", method="TFT")
 
 # save fig
 fig.savefig("DMU_VAE_avg.svg", format="svg", bbox_inches="tight")
-fig2.savefig("DMU_SVD_avg.svg", format="svg", bbox_inches="tight")
+# fig2.savefig("DMU_SVD_avg.svg", format="svg", bbox_inches="tight")
 
 uNM.plot_TFT_vs_distances(healthy_distance_avg, FSHD_distance_avg, DM_distance_avg, NM_file_path, title="TFT Across Muscular Dystrophies")
 
@@ -713,295 +784,434 @@ plt.show()
 
 # # %% Fine tuning the VAE for neuromuscular datasets
 # train_loader_fine_tune, val_loader_fine_tune = makeDataset([NM_dataset], analysis_angles, batch_size=batch_size)
-# # define a linear layer classifier of mu to 2 classes
-# import torch.nn as nn
-# import copy
-# class LinearClassifier(nn.Module):
-#     def __init__(self, input_dim, output_dim):
-#         super(LinearClassifier, self).__init__()
-#         self.fc = nn.Linear(input_dim, output_dim)
-#
-#     def forward(self, x):
-#         return self.fc(x)
-#
-# # Define the model
-# classifier = LinearClassifier(z_dims, 2).to(device)
-# delta = 10
-#
-# model_FT = copy.deepcopy(model)
-# model_FT.load_state_dict(torch.load(savepath, weights_only=True))
-# # define savepath as the old savepath with _fine_tune added before the .pth
-# savepath_FT = savepath.replace(".pth", "_fine_tune.pth")
-# uTraining.fine_tune_vae_save_best(model_FT, classifier, train_loader_fine_tune, val_loader_fine_tune, device, numJoints, time_steps, zTrans_epochs, scale_cache, savepath_FT, delta)
-# # load the fine-tuned model
-# model_FT.load_state_dict(torch.load(savepath_FT, weights_only=True))
-# model_FT.eval()
+# define a linear layer classifier of mu to 2 classes
+import torch.nn as nn
+import copy
+class LinearClassifier(nn.Module):
+    def __init__(self, input_dim, output_dim):
+        super(LinearClassifier, self).__init__()
+        self.fc = nn.Linear(input_dim, output_dim)
 
-# %% Plot the Latent space of the model
-# uTraining.plot_latent_space_all_disorders(model, val_loader_fine_tune, device)
-# uTraining.plot_latent_space_all_disorders(model_FT, val_loader_fine_tune, device)
+    def forward(self, x):
+        return self.fc(x)
+
+# Define the model
+classifier = LinearClassifier(z_dims, 2).to(device)
+delta = 0
 #
-# healthy_mu_FT, FSHD_mu_FT, DM_mu_FT = uNM.get_NM_mu_values(model_FT, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
+# # model_FT = copy.deepcopy(model)
+# # model_FT.load_state_dict(torch.load(savepath, weights_only=True))
+# # # define savepath as the old savepath with _fine_tune added before the .pth
+# # savepath_FT = savepath.replace(".pth", "_fine_tune.pth")
+# # uTraining.fine_tune_vae_save_best(model_FT, classifier, train_loader_fine_tune, val_loader_fine_tune, device, numJoints, time_steps, zTrans_epochs, scale_cache, savepath_FT, delta)
+# # # load the fine-tuned model
+# # model_FT.load_state_dict(torch.load(savepath_FT, weights_only=True))
+# # model_FT.eval()
 #
-# healthy_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_FT)
-# FSHD_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_FT)
-# DM_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_FT)
-# fig = uNM.plot_NM_vs_metric(healthy_distance_FT, FSHD_distance_FT, DM_distance_FT, NM_file_path, metric="Deviation from Mean Unimpaired")
+# # %% Plot the Latent space of the model
+# # uTraining.plot_latent_space_all_disorders(model, val_loader_fine_tune, device)
+# # uTraining.plot_latent_space_all_disorders(model_FT, val_loader_fine_tune, device)
+# #
+# # healthy_mu_FT, FSHD_mu_FT, DM_mu_FT = uNM.get_NM_mu_values(model_FT, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path)
+# #
+# # healthy_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu_FT)
+# # FSHD_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu_FT)
+# # DM_distance_FT = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu_FT)
+# # fig = uNM.plot_NM_vs_metric(healthy_distance_FT, FSHD_distance_FT, DM_distance_FT, NM_file_path, metric="Deviation from Mean Unimpaired")
+#
+# # %% Train SVMs
+# subject_dicts = [
+#     ('Healthy', healthy_mu),
+#     ('FSHD', FSHD_mu),
+#     ('DM', DM_mu),
+# ]
+# # subject_dicts_FT = [
+# #     ('Healthy', healthy_mu_FT),
+# #     ('FSHD', FSHD_mu_FT),
+# #     ('DM', DM_mu_FT),
+# # ]
+# label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
+# class_names = ['Healthy', 'FSHD', 'DM']
+#
+# acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+# acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
+# acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
+# # acc_muFT, f1_muFT = uNM.run_feature_svm_cv(subject_dicts_FT, feature_key="mu", label_map=label_map, class_names=class_names)
+# acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+#                                                    dataset_paths=[NM_dataset], joint_names=all_angles, vae=model,
+#                                                    classifier=classifier, device=device, numJoints=numJoints,
+#                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune",
+#                                                    batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
+#                                                    feature_key="mu", delta=1, time_steps=time_steps,
+#                                                    use_class_loss=True) # use_class_loss=True to select the best model based on classification accuracy
+# results = {
+#     # 'Feature': ['10mwt_features', 'parker_features', 'mu'],#, 'mu_FT'],
+#     # 'Accuracy': [acc_10mwt, acc_parker, acc_mu],#, acc_muFT],
+#     # 'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu],#, f1_muFT]
+#     'Feature': ['10mwt_features', 'parker_features', 'mu', 'mu_FT'],
+#     'Accuracy': [acc_10mwt, acc_parker, acc_mu, acc_muFT],
+#     'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu, f1_muFT]
+# }
+#
+# # Convert to long-form DataFrame for seaborn
+# df = pd.DataFrame(results)
+# df_melted = df.melt(id_vars='Feature', var_name='Metric', value_name='Score')
+#
+# # Plot
+# plt.figure(figsize=(8, 5))
+# sns.barplot(data=df_melted, x='Metric', y='Score', hue='Feature')
+# plt.ylim(0, 1.0)
+# plt.title('SVM Classification Performance: 3 Way')
+# plt.ylabel('Score')
+# plt.xlabel('Feature Set')
+# plt.legend(title='Metric')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
 
 # %% Train SVMs
 subject_dicts = [
-    ('Healthy', healthy_mu),
     ('FSHD', FSHD_mu),
     ('DM', DM_mu),
 ]
-# subject_dicts_FT = [
-#     ('Healthy', healthy_mu_FT),
-#     ('FSHD', FSHD_mu_FT),
-#     ('DM', DM_mu_FT),
-# ]
-label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
-class_names = ['Healthy', 'FSHD', 'DM']
-
-acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
-acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
-acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
-# acc_muFT, f1_muFT = uNM.run_feature_svm_cv(subject_dicts_FT, feature_key="mu", label_map=label_map, class_names=class_names)
-
-results = {
-    'Feature': ['10mwt_features', 'parker_features', 'mu'],#, 'mu_FT'],
-    'Accuracy': [acc_10mwt, acc_parker, acc_mu],#, acc_muFT],
-    'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu],#, f1_muFT]
-    # 'Feature': ['10mwt_features', 'parker_features', 'mu', 'mu_FT'],
-    # 'Accuracy': [acc_10mwt, acc_parker, acc_mu, acc_muFT],
-    # 'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu, f1_muFT]
-}
-
-# Convert to long-form DataFrame for seaborn
-df = pd.DataFrame(results)
-df_melted = df.melt(id_vars='Feature', var_name='Metric', value_name='Score')
-
-# Plot
-plt.figure(figsize=(8, 5))
-sns.barplot(data=df_melted, x='Metric', y='Score', hue='Feature')
-plt.ylim(0, 1.0)
-plt.title('SVM Classification Performance: 3 Way')
-plt.ylabel('Score')
-plt.xlabel('Feature Set')
-plt.legend(title='Metric')
-sns.despine(trim=True)
-plt.tight_layout()
-plt.show()
-
-# %% Train SVMs
-subject_dicts = [
-    ('FSHD', FSHD_mu),
-    ('DM', DM_mu),
-]
-# subject_dicts_FT = [
-#     ('FSHD', FSHD_mu_FT),
-#     ('DM', DM_mu_FT),
-# ]
+class_mapping = {
+        '[\'FSHD\']': 0,
+        '[\'DM\']': 1
+    }
 label_map = {'FSHD': 1, 'DM': 2}
 class_names = ['FSHD', 'DM']
 
 acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
 acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
 acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
-# acc_muFT, f1_muFT = uNM.run_feature_svm_cv(subject_dicts_FT, feature_key="mu", label_map=label_map, class_names=class_names)
+acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+                                                   dataset_paths=[NM_dataset], joint_names=all_angles, vae=model,
+                                                   classifier=classifier, device=device, numJoints=numJoints,
+                                                   num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_FHSD_DM",
+                                                   batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
+                                                   feature_key="mu", delta=1, time_steps=time_steps,
+                                                   use_class_loss=True, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
+# %%
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pandas as pd
+# set the default style for plt of fontsize to be 8 and arial
+sns.reset_defaults()
 
-results = {
-    'Feature': ['10mwt_features', 'parker_features', 'mu'],#, 'mu_FT'],
-    'Accuracy': [acc_10mwt, acc_parker, acc_mu],#, acc_muFT],
-    'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu],#, f1_muFT]
-    # 'Feature': ['10mwt_features', 'parker_features', 'mu', 'mu_FT'],
-    # 'Accuracy': [acc_10mwt, acc_parker, acc_mu, acc_muFT],
-    # 'Weighted F1 Score': [f1_10mwt, f1_parker, f1_mu, f1_muFT]
+plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
+# reset the style of seaborn to plt default
+
+
+# Include a dummy feature with accuracy = 0 to keep the spacing
+df = pd.DataFrame({
+    'Feature': ['10mwt', 'mu', 'mu_FT', 'SPACER', 'parker'],
+    'Balanced Accuracy': [acc_10mwt, acc_mu, acc_muFT, 0, acc_parker]
+})
+
+# Set color palette by feature
+feature_palette = {
+    '10mwt': '#1f77b4',
+    'mu': '#ff7f0e',
+    'mu_FT': '#d62728',
+    'parker': '#2ca02c',
+    'SPACER': 'white'  # make the bar invisible
 }
 
-# Convert to long-form DataFrame for seaborn
-df = pd.DataFrame(results)
-df_melted = df.melt(id_vars='Feature', var_name='Metric', value_name='Score')
+# Plot with x=Feature, color by Feature
+plt.figure(figsize=(3.5, 3.5))
+ax = sns.barplot(data=df, x='Feature', y='Balanced Accuracy', palette=feature_palette)
 
-# Plot
-plt.figure(figsize=(8, 5))
-sns.barplot(data=df_melted, x='Metric', y='Score', hue='Feature')
-plt.ylim(0, 1.0)
-plt.title('SVM Classification Performance: FSHD vs DM')
-plt.ylabel('Score')
-plt.xlabel('Feature Set')
-plt.legend(title='Metric')
+# Remove the white bar’s edge
+for patch, label in zip(ax.patches, df['Feature']):
+    if label == 'SPACER':
+        patch.set_linewidth(0)
+
+# Add value annotations (skip the spacer)
+for patch, label in zip(ax.patches, df['Feature']):
+    if label != 'SPACER':
+        height = patch.get_height()
+        ax.annotate(f"{height:.2f}", (patch.get_x() + patch.get_width()/2, height + 0.01),
+                    ha='center', va='bottom', fontsize=8)
+
+# Adjust x-tick labels to hide the SPACER
+ax.set_xticks([0, 1, 2, 4])
+ax.set_xticklabels(['', '', '', ''])
+
+# Add group labels under the x-axis
+plt.text(1, -0.04, 'Walking Features', ha='center', va='top', fontsize=10)
+plt.text(4, -0.04, 'Multi-Activity\nFeatures', ha='center', va='top', fontsize=10)
+
+# Final plot formatting
+plt.ylim(0, 1)
+plt.ylabel('Balanced Accuracy', fontsize=10)
+plt.xlabel('')
+plt.title('FSHD vs DM Classification')
 sns.despine(trim=True)
 plt.tight_layout()
+
+# Custom legend (only show the relevant features, skip spacer)
+handles = [
+    plt.Rectangle((0,0),1,1, color=feature_palette[feat]) for feat in ['10mwt', 'mu', 'mu_FT', 'parker']
+]
+labels = ['10m Walk', 'VAE', 'VAE (FT)', 'Multi-Activity']
+plt.legend(handles, labels, title='Feature', loc='upper right')
+plt.savefig("FSHD_DM_SVM_Classification.svg", format="svg", bbox_inches="tight", dpi=300)
 plt.show()
-
-# %% Save the model
-torch.save(model.state_dict(), "model_backup.pth")
-
-
-# # %% Counting patients
 #
-# training_patient_count = len(train_loader.dataset.metadata['patientId'].unique())
-# print(f"Training patient count: {training_patient_count}")
-# validation_patient_count = len(val_loader_noOpenCap.dataset.metadata['patientId'].unique())
-# print(f"Validation patient count: {validation_patient_count}")
-# test_patient_count = len(loader_NM.dataset.metadata['patientId'].unique()) + len(loader_parkinson.dataset.metadata['patientId'].unique()) + len(val_loader_OpenCap.dataset.metadata['patientId'].unique())
-# print(f"Test patient count: {test_patient_count}")
-#
-# # # HOA and KOA
-# # training_HOA_count = len(train_loader_HOA.dataset.metadata['patientId'].unique())
-# # print(f"Training HOA patient count: {training_HOA_count}")
-# # validation_HOA_count = len(val_loader_HOA.dataset.metadata['patientId'].unique())
-# # print(f"Validation HOA patient count: {validation_HOA_count}")
-# # training_KOA_count = len(train_loader_KOA.dataset.metadata['patientId'].unique())
-# # print(f"Training KOA patient count: {training_KOA_count}")
-# # validation_KOA_count = len(val_loader_KOA.dataset.metadata['patientId'].unique())
-# # print(f"Validation KOA patient count: {validation_KOA_count}")
-#
-# # %%
-# def count_unique_patients_by_tag(loader):
-#     metadata = loader.dataset.metadata
-#
-#     # Drop duplicate patients
-#     unique_patients = metadata.drop_duplicates(subset='patientId')
-#
-#     # Explode the subjectTags column if it's a list per row
-#     exploded = unique_patients.explode('subjectTags')
-#
-#     # Count unique patients per tag
-#     tag_counts = exploded['subjectTags'].value_counts()
-#
-#     return tag_counts
-#
-# print(f"\nTraining tag counts: {training_patient_count} patients")
-# print(count_unique_patients_by_tag(train_loader))
-#
-# print(f"\nValidation tag counts: {validation_patient_count} patients")
-# print(count_unique_patients_by_tag(val_loader_noOpenCap))
-#
-# print(f"\nTest tag counts: {test_patient_count} patients")
-# test_metadata = pd.concat([
-#     loader_NM.dataset.metadata.drop_duplicates(subset='patientId'),
-#     loader_parkinson.dataset.metadata.drop_duplicates(subset='patientId'),
-#     val_loader_OpenCap.dataset.metadata.drop_duplicates(subset='patientId')
-# ])
-# test_metadata = test_metadata.explode('subjectTags')
-# print(test_metadata['subjectTags'].value_counts())
-#
-#
-# # # %% counting ages
-# # # Assuming the 'loader_healthy' DataLoader has a 'metadata' DataFrame with an 'age' column
-# # metadata_df = val_loader_healthy_noOpenCap.dataset.metadata
-# #
-# # unique_patients = metadata_df.drop_duplicates(subset='patientId')
-# #
-# # # Count the number of unique participants >= 65 years old
-# # count_65_or_older = (unique_patients['age'] >= 65).sum()
-# # count_65_or_older += (unique_patients['age'] == -1).sum()
-# #
-# # # Count the number of unique participants < 18 years old
-# # count_under_18 = (unique_patients['age'] < 18).sum()
-# # count_under_18 -= (unique_patients['age'] == -1).sum()
-# #
-# # # metadata_df = val_loader_healthy.dataset.metadata
-# # # unique_patients = metadata_df.drop_duplicates(subset='patientId')
-# # # # Count the number of unique participants >= 65 years old
-# # # count_65_or_older += (unique_patients['age'] >= 65).sum()
-# # # count_65_or_older += (unique_patients['age'] == -1).sum()
-# # # # Count the number of unique participants < 18 years old
-# # # count_under_18 += (unique_patients['age'] < 18).sum()
-# # # count_under_18 -= (unique_patients['age'] == -1).sum()
-# #
-# # # Print the results
-# # print(f"Participants >= 65 years old: {count_65_or_older}")
-# # print(f"Participants < 18 years old: {count_under_18}")
-# # print(f"Participants young adults: {len(unique_patients) - count_65_or_older - count_under_18}")
-#
-#
-# # %% Donut Chart
-# import matplotlib.pyplot as plt
-# from matplotlib.gridspec import GridSpec
-#
-# # Counts per tag
-# train_healthy_count = 182 + 32
-# train_counts = {
-#     'Pediatric': 2, 'Young Adults': 128, 'Geriatric': 84,
-#     'Cerebral Palsy': 4, 'Hip OA': 73, 'Knee OA': 58,
-#     'Stroke': 32,
-# }
-# val_healthy_count = 66 + 15
-# val_counts = {
-#     'Pediatric': 1, 'Young Adults': 44, 'Geriatric': 36,
-#     'Cerebral Palsy': 2, 'Hip OA': 32, 'Knee OA': 25,
-#     'Stroke': 15,
-# }
-# test_healthy_count = 13
-# test_counts = {
-#     'Young Adults': 12, 'Geriatric': 1,
-#     'Parkinson\'s': 26,
-#     'Neuromuscular (FSHD)': 26, 'Neuromuscular (DM)': 55
-# }
-#
-# # Consistent colors
-# tag_color_map = {
-#     'Pediatric': "#A8E6CF",
-#     'Young Adults': "#80D9BD",
-#     'Geriatric': "#64C1AB",
-#     'Parkinson\'s': "#D8B4E2",
-#     'Stroke': "#FFF275",
-#     'Cerebral Palsy': "#F28CAC",
-#     'Hip OA': "#87CEFA",
-#     'Knee OA': "#A6A1E0",
-#     'Neuromuscular (FSHD)': "#FFBCB3",
-#     'Neuromuscular (DM)': "#FFB570"
-# }
-#
-# # Totals
-# train_total = sum(train_counts.values())
-# val_total = sum(val_counts.values())
-# test_total = sum(test_counts.values())
-#
-# # Scaled radii (based on perceptual area ∝ sqrt(N))
-# base_radius = 1.2
-# train_radius = base_radius
-# val_radius = base_radius * (val_total / train_total) ** 0.5
-# test_radius = base_radius * (test_total / train_total) ** 0.5
-#
-# # Create figure with custom grid layout
-# fig = plt.figure(figsize=(16, 10))
-# gs = GridSpec(2, 3, figure=fig)
-#
-# # Assign subplots
-# ax_train = fig.add_subplot(gs[:, :2])  # 2x2 block
-# ax_val = fig.add_subplot(gs[0, 2])
-# ax_test = fig.add_subplot(gs[1, 2])
-#
-# def plot_donut(ax, data, radius, title):
-#     labels = list(data.keys())
-#     sizes = list(data.values())
-#     colors = [tag_color_map[label] for label in labels]
-#     labels_with_n = [f"{label}\n(n={n})" for label, n in zip(labels, sizes)]
-#
-#     # Plot donut by adjusting width based on outer radius
-#     wedges, _ = ax.pie(
-#         sizes,
-#         radius=radius,
-#         labels=labels_with_n,
-#         colors=colors,
-#         startangle=90,
-#         counterclock=False,
-#         wedgeprops=dict(width=radius*0.45, edgecolor='white'),
-#         textprops={'fontsize': 10}
-#     )
-#
-#     # ax.set_title(title, fontsize=14, weight='bold')
-#     ax.text(0, 0, f"{title}\n(n={sum(sizes)})", ha='center', va='center', fontsize=16, weight='bold')
-#     ax.axis('equal')
-#
-# # Plot each donut
-# plot_donut(ax_train, train_counts, train_radius, f"Training")
-# plot_donut(ax_val, val_counts, val_radius, f"Validation")
-# plot_donut(ax_test, test_counts, test_radius, f"Testing")
-#
+# # %% Train SVMs for healthy vs DM
+# subject_dicts = [
+#     ('Healthy', healthy_mu),
+#     ('DM', DM_mu),
+# ]
+# class_mapping = {
+#         '[\'healthy\']': 0,
+#         '[\'DM\']': 1
+#     }
+# label_map = {'Healthy': 0, 'DM': 1}
+# class_names = ['Healthy', 'DM']
+# acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+# acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
+# acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
+# acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+#                                                     dataset_paths=[NM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
+#                                                     classifier=classifier, device=device, numJoints=numJoints,
+#                                                     num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_DM",
+#                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
+#                                                     feature_key="mu", delta=1, time_steps=time_steps,
+#                                                     use_class_loss=True, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
+# # Create DataFrame
+# df = pd.DataFrame({
+#     'Feature': ['10mwt', 'mu', 'mu_FT', 'parker'],
+#     'Balanced Accuracy': [acc_10mwt, acc_mu, acc_muFT, acc_parker],
+#     'Group': ['Walking Features'] * 3 + ['Multi-Activity Features']
+# })
+# plt.figure(figsize=(8, 5))
+# sns.barplot(data=df, x='Group', y='Balanced Accuracy', hue='Feature')
+# plt.ylim(0, 1.0)
+# plt.title('Balanced Accuracy: Healthy vs DM Classification')
+# plt.ylabel('Balanced Accuracy')
+# plt.xlabel('')
+# sns.despine(trim=True)
 # plt.tight_layout()
-# plt.savefig("participant_distribution_donuts.svg", format='svg', bbox_inches='tight')
 # plt.show()
+#
+# # Print the accuracies
+# print(f"10mwt Accuracy: {acc_10mwt:.4f}")
+# print(f"mu Accuracy: {acc_mu:.4f}")
+# print(f"mu Fine-Tuned Accuracy: {acc_muFT:.4f}")
+# print(f"Parker Accuracy: {acc_parker:.4f}")
+#
+# # %% Train SVMs for healthy vs FSHD
+# subject_dicts = [
+#     ('Healthy', healthy_mu),
+#     ('FSHD', FSHD_mu),
+# ]
+# class_mapping = {
+#         '[\'healthy\']': 0,
+#         '[\'FSHD\']': 1
+#     }
+# label_map = {'Healthy': 0, 'FSHD': 1}
+# class_names = ['Healthy', 'FSHD']
+# acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+# acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
+# acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
+# acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+#                                                     dataset_paths=[NM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
+#                                                     classifier=classifier, device=device, numJoints=numJoints,
+#                                                     num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_FSHD",
+#                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
+#                                                     feature_key="mu", delta=1, time_steps=time_steps,
+#                                                     use_class_loss=True, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
+# # Create DataFrame
+# df = pd.DataFrame({
+#     'Feature': ['10mwt', 'mu', 'mu_FT', 'parker'],
+#     'Balanced Accuracy': [acc_10mwt, acc_mu, acc_muFT, acc_parker],
+#     'Group': ['Walking Features'] * 3 + ['Multi-Activity Features']
+# })
+# plt.figure(figsize=(8, 5))
+# sns.barplot(data=df, x='Group', y='Balanced Accuracy', hue='Feature')
+# plt.ylim(0, 1.0)
+# plt.title('Balanced Accuracy: Healthy vs FSHD Classification')
+# plt.ylabel('Balanced Accuracy')
+# plt.xlabel('')
+# sns.despine(trim=True)
+# plt.tight_layout()
+# plt.show()
+#
+# # Print the accuracies
+# print(f"10mwt Accuracy: {acc_10mwt:.4f}")
+# print(f"mu Accuracy: {acc_mu:.4f}")
+# print(f"mu Fine-Tuned Accuracy: {acc_muFT:.4f}")
+# print(f"Parker Accuracy: {acc_parker:.4f}")
+#
+# # %% Save the model
+# # torch.save(model_FT.state_dict(), "final_vae_model_path_FTwithNeuro.pth")
+#
+#
+# # # %% Counting patients
+# #
+# # training_patient_count = len(train_loader.dataset.metadata['patientId'].unique())
+# # print(f"Training patient count: {training_patient_count}")
+# # validation_patient_count = len(val_loader_noOpenCap.dataset.metadata['patientId'].unique())
+# # print(f"Validation patient count: {validation_patient_count}")
+# # test_patient_count = len(loader_NM.dataset.metadata['patientId'].unique()) + len(loader_parkinson.dataset.metadata['patientId'].unique()) + len(val_loader_OpenCap.dataset.metadata['patientId'].unique())
+# # print(f"Test patient count: {test_patient_count}")
+# #
+# # # # HOA and KOA
+# # # training_HOA_count = len(train_loader_HOA.dataset.metadata['patientId'].unique())
+# # # print(f"Training HOA patient count: {training_HOA_count}")
+# # # validation_HOA_count = len(val_loader_HOA.dataset.metadata['patientId'].unique())
+# # # print(f"Validation HOA patient count: {validation_HOA_count}")
+# # # training_KOA_count = len(train_loader_KOA.dataset.metadata['patientId'].unique())
+# # # print(f"Training KOA patient count: {training_KOA_count}")
+# # # validation_KOA_count = len(val_loader_KOA.dataset.metadata['patientId'].unique())
+# # # print(f"Validation KOA patient count: {validation_KOA_count}")
+# #
+# # # %%
+# # def count_unique_patients_by_tag(loader):
+# #     metadata = loader.dataset.metadata
+# #
+# #     # Drop duplicate patients
+# #     unique_patients = metadata.drop_duplicates(subset='patientId')
+# #
+# #     # Explode the subjectTags column if it's a list per row
+# #     exploded = unique_patients.explode('subjectTags')
+# #
+# #     # Count unique patients per tag
+# #     tag_counts = exploded['subjectTags'].value_counts()
+# #
+# #     return tag_counts
+# #
+# # print(f"\nTraining tag counts: {training_patient_count} patients")
+# # print(count_unique_patients_by_tag(train_loader))
+# #
+# # print(f"\nValidation tag counts: {validation_patient_count} patients")
+# # print(count_unique_patients_by_tag(val_loader_noOpenCap))
+# #
+# # print(f"\nTest tag counts: {test_patient_count} patients")
+# # test_metadata = pd.concat([
+# #     loader_NM.dataset.metadata.drop_duplicates(subset='patientId'),
+# #     loader_parkinson.dataset.metadata.drop_duplicates(subset='patientId'),
+# #     val_loader_OpenCap.dataset.metadata.drop_duplicates(subset='patientId')
+# # ])
+# # test_metadata = test_metadata.explode('subjectTags')
+# # print(test_metadata['subjectTags'].value_counts())
+# #
+# #
+# # # # %% counting ages
+# # # # Assuming the 'loader_healthy' DataLoader has a 'metadata' DataFrame with an 'age' column
+# # # metadata_df = val_loader_healthy_noOpenCap.dataset.metadata
+# # #
+# # # unique_patients = metadata_df.drop_duplicates(subset='patientId')
+# # #
+# # # # Count the number of unique participants >= 65 years old
+# # # count_65_or_older = (unique_patients['age'] >= 65).sum()
+# # # count_65_or_older += (unique_patients['age'] == -1).sum()
+# # #
+# # # # Count the number of unique participants < 18 years old
+# # # count_under_18 = (unique_patients['age'] < 18).sum()
+# # # count_under_18 -= (unique_patients['age'] == -1).sum()
+# # #
+# # # # metadata_df = val_loader_healthy.dataset.metadata
+# # # # unique_patients = metadata_df.drop_duplicates(subset='patientId')
+# # # # # Count the number of unique participants >= 65 years old
+# # # # count_65_or_older += (unique_patients['age'] >= 65).sum()
+# # # # count_65_or_older += (unique_patients['age'] == -1).sum()
+# # # # # Count the number of unique participants < 18 years old
+# # # # count_under_18 += (unique_patients['age'] < 18).sum()
+# # # # count_under_18 -= (unique_patients['age'] == -1).sum()
+# # #
+# # # # Print the results
+# # # print(f"Participants >= 65 years old: {count_65_or_older}")
+# # # print(f"Participants < 18 years old: {count_under_18}")
+# # # print(f"Participants young adults: {len(unique_patients) - count_65_or_older - count_under_18}")
+# #
+# #
+# # # %% Donut Chart
+# # import matplotlib.pyplot as plt
+# # from matplotlib.gridspec import GridSpec
+# #
+# # # Counts per tag
+# # train_healthy_count = 182 + 32
+# # train_counts = {
+# #     'Pediatric': 2, 'Young Adults': 128, 'Geriatric': 84,
+# #     'Cerebral Palsy': 4, 'Hip OA': 73, 'Knee OA': 58,
+# #     'Stroke': 32,
+# # }
+# # val_healthy_count = 66 + 15
+# # val_counts = {
+# #     'Pediatric': 1, 'Young Adults': 44, 'Geriatric': 36,
+# #     'Cerebral Palsy': 2, 'Hip OA': 32, 'Knee OA': 25,
+# #     'Stroke': 15,
+# # }
+# # test_healthy_count = 13
+# # test_counts = {
+# #     'Young Adults': 12, 'Geriatric': 1,
+# #     'Parkinson\'s': 26,
+# #     'Neuromuscular (FSHD)': 26, 'Neuromuscular (DM)': 55
+# # }
+# #
+# # # Consistent colors
+# # tag_color_map = {
+# #     'Pediatric': "#A8E6CF",
+# #     'Young Adults': "#80D9BD",
+# #     'Geriatric': "#64C1AB",
+# #     'Parkinson\'s': "#D8B4E2",
+# #     'Stroke': "#FFF275",
+# #     'Cerebral Palsy': "#F28CAC",
+# #     'Hip OA': "#87CEFA",
+# #     'Knee OA': "#A6A1E0",
+# #     'Neuromuscular (FSHD)': "#FFBCB3",
+# #     'Neuromuscular (DM)': "#FFB570"
+# # }
+# #
+# # # Totals
+# # train_total = sum(train_counts.values())
+# # val_total = sum(val_counts.values())
+# # test_total = sum(test_counts.values())
+# #
+# # # Scaled radii (based on perceptual area ∝ sqrt(N))
+# # base_radius = 1.2
+# # train_radius = base_radius
+# # val_radius = base_radius * (val_total / train_total) ** 0.5
+# # test_radius = base_radius * (test_total / train_total) ** 0.5
+# #
+# # # Create figure with custom grid layout
+# # fig = plt.figure(figsize=(16, 10))
+# # gs = GridSpec(2, 3, figure=fig)
+# #
+# # # Assign subplots
+# # ax_train = fig.add_subplot(gs[:, :2])  # 2x2 block
+# # ax_val = fig.add_subplot(gs[0, 2])
+# # ax_test = fig.add_subplot(gs[1, 2])
+# #
+# # def plot_donut(ax, data, radius, title):
+# #     labels = list(data.keys())
+# #     sizes = list(data.values())
+# #     colors = [tag_color_map[label] for label in labels]
+# #     labels_with_n = [f"{label}\n(n={n})" for label, n in zip(labels, sizes)]
+# #
+# #     # Plot donut by adjusting width based on outer radius
+# #     wedges, _ = ax.pie(
+# #         sizes,
+# #         radius=radius,
+# #         labels=labels_with_n,
+# #         colors=colors,
+# #         startangle=90,
+# #         counterclock=False,
+# #         wedgeprops=dict(width=radius*0.45, edgecolor='white'),
+# #         textprops={'fontsize': 10}
+# #     )
+# #
+# #     # ax.set_title(title, fontsize=14, weight='bold')
+# #     ax.text(0, 0, f"{title}\n(n={sum(sizes)})", ha='center', va='center', fontsize=16, weight='bold')
+# #     ax.axis('equal')
+# #
+# # # Plot each donut
+# # plot_donut(ax_train, train_counts, train_radius, f"Training")
+# # plot_donut(ax_val, val_counts, val_radius, f"Validation")
+# # plot_donut(ax_test, test_counts, test_radius, f"Testing")
+# #
+# # plt.tight_layout()
+# # plt.savefig("participant_distribution_donuts.svg", format='svg', bbox_inches='tight')
+# # plt.show()

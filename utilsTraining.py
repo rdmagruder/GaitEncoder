@@ -40,7 +40,7 @@ def train_vae(vae, optimizer, train_loader, val_loader, device, numJoints, time_
             for batch in val_loader:
                 data_val, metadata_val, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
                 actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
-                x_recon, z, mu, log_var, pred_gait_speed = vae(data_val)
+                x_recon, z, mu, log_var, pred_gait_speed = vae(data_val, use_reparam=False)
                 loss, _ = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
                 val_loss += loss.item()
             val_losses.append(val_loss / len(val_loader))
@@ -84,7 +84,7 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
             for batch in val_loader:
                 data_val, metadata_val, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
                 actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
-                x_recon, z, mu, log_var, pred_gait_speed = vae(data_val)
+                x_recon, z, mu, log_var, pred_gait_speed = vae(data_val, use_reparam=False)
                 loss, loss_cache_val = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
                 val_loss += loss.item()
                 recon_loss += loss_cache_val[0].item()
@@ -121,7 +121,7 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
 
     return train_losses, val_losses, loss_dict
 
-def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1):
+def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1, use_class_loss=False, class_mapping=None):
     for param in vae.parameters():
         param.requires_grad = False
 
@@ -142,14 +142,6 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
     train_losses, val_losses = [], []
     recon_losses, kl_losses, gs_losses, class_losses = [], [], [], []
     start_time = time.perf_counter()
-
-    class_mapping = {
-        # '[\'healthy\']': 0,
-        # '[\'FSHD\']': 1,
-        # '[\'DM\']': 2
-        '[\'FSHD\']': 0,
-        '[\'DM\']': 1
-    }
 
     for epoch in range(num_epochs):
         vae.train()
@@ -207,7 +199,7 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
                 if (class_labels == -1).any():
                     continue
 
-                x_recon, z, mu, log_var, pred_gait_speed = vae(data)
+                x_recon, z, mu, log_var, pred_gait_speed = vae(data, use_reparam=False)
                 class_logits = classifier(mu)
                 class_loss = F.cross_entropy(class_logits, class_labels) * delta
                 val_class_loss += class_loss.item()
@@ -228,12 +220,20 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
         if (epoch + 1) % 5 == 0:
             print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Class Val Loss: {class_losses[-1]:.4f}")
 
-        if val_losses[-1] < best_val_loss:
-            best_val_loss = val_losses[-1]
-            best_model = vae.state_dict()
-            torch.save(best_model, save_path)
-            epoch_saved = epoch + 1
-            print(f"Best model saved at epoch {epoch_saved}")
+        if use_class_loss:
+            if class_losses[-1] < best_val_loss:
+                best_val_loss = class_losses[-1]
+                best_model = vae.state_dict()
+                torch.save(best_model, save_path)
+                epoch_saved = epoch + 1
+                print(f"Best model saved at epoch {epoch_saved}")
+        else:
+            if val_losses[-1] < best_val_loss:
+                best_val_loss = val_losses[-1]
+                best_model = vae.state_dict()
+                torch.save(best_model, save_path)
+                epoch_saved = epoch + 1
+                print(f"Best model saved at epoch {epoch_saved}")
 
         # if it has been >30 epochs since the last best model was saved, break
         if epoch - epoch_saved > 30:
@@ -770,7 +770,7 @@ def get_peak_angle(model, data_loader, device, joint, verbose=False):
 
 
 # Get average mu values for a healthy control group
-def healthy_mu_values(vae, data_loader, device):
+def healthy_mu_values(vae, data_loader, device, filter_by_gait_speed=True):
     vae.eval()
     healthy_mu_values = []
 
@@ -783,7 +783,14 @@ def healthy_mu_values(vae, data_loader, device):
 
         for i in range(len(metadata)):
             if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 > metadata[i]['age'] >= 18:
-                healthy_mu_values.append(mu[i].cpu().numpy())
+                if filter_by_gait_speed:
+                    if metadata[i]['gait_speed'] >= 1.2:
+                        healthy_mu_values.append(mu[i].cpu().numpy())
+                else:
+                    healthy_mu_values.append(mu[i].cpu().numpy())
+
+
+
 
     return np.array(healthy_mu_values)
 
@@ -803,6 +810,25 @@ def stroke_mu_values(vae, data_loader, device):
                 stroke_mu_values.append({'mu': mu[i].cpu().numpy()})
 
     return stroke_mu_values
+
+def get_mu_values(vae, data_loader, device, condition=None, prepost=None):
+    vae.eval()
+    mu_values = []
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            tags = metadata[i]['subjectTags']  # e.g., ['healthy']
+            if condition is None or condition in tags:
+                mu_values.append(mu[i].cpu().numpy())
+            tags_prepost = metadata[i]['prepost']  # e.g., 'on'
+            if prepost is None or prepost == tags_prepost:
+                mu_values.append(mu[i].cpu().numpy())
+    return np.array(mu_values)
 
 
 # Get average svd values for a healthy control group
@@ -879,22 +905,32 @@ def print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint
     model.eval()
     mae_values = []
     val_values = []
+    joint_idx = joint_names.index(joint)
+
     with torch.no_grad():
         for batch in data_loader:
             data = batch['features'].float().to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data, use_reparam=False)
+            x_recon, *_ = model(data, use_reparam=False)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
-            mae = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
-            mae_values.extend(mae)
+            mask = batch['mask'].cpu().numpy()  # shape: (batch_size, n_joints)
+
+            joint_mask = mask[:, joint_idx]  # shape: (batch_size,)
+            joint_mae = np.mean(np.abs(data[:, :, joint_idx] - x_recon[:, :, joint_idx]), axis=1)
+
+            # Apply the mask: keep only unmasked subjects
+            mae_values.extend(joint_mae[joint_mask == 1])
 
         for batch in val_loader:
             data = batch['features'].float().to(device)
-            x_recon, z, mu, log_var, pred_gait_speed = model(data, use_reparam=False)
+            x_recon, *_ = model(data, use_reparam=False)
             data = data.cpu().numpy()
             x_recon = x_recon.cpu().numpy()
-            val = np.mean(np.abs(data[:, :, joint_names.index(joint)] - x_recon[:, :, joint_names.index(joint)]), axis=1)
-            val_values.extend(val)
+            mask = batch['mask'].cpu().numpy()
+
+            joint_mask = mask[:, joint_idx]
+            joint_mae = np.mean(np.abs(data[:, :, joint_idx] - x_recon[:, :, joint_idx]), axis=1)
+            val_values.extend(joint_mae[joint_mask == 1])
 
     mae_values = np.array(mae_values)
     val_values = np.array(val_values)
@@ -910,8 +946,9 @@ def print_joint_reconstruction_mae_list(model, data_loader, val_loader, device, 
     val_values = []
     for joint in joints:
         mae, val = print_joint_reconstruction_mae(model, data_loader, val_loader, device, joint_names, joint, verbose=False)
-        mae_values.append(mae)
-        val_values.append(val)
+        if len(mae)>0 and len(val)>0:
+            mae_values.append(np.mean(mae))
+            val_values.append(np.mean(val))
 
     mae_values = np.array(mae_values)
     val_values = np.array(val_values)

@@ -52,7 +52,7 @@ class Decoder(nn.Module):
 
 
 class VariationalAutoEncoder(nn.Module):
-    def __init__(self, input_dim, hidden_layers, z_dims, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, normalize=(0, 1)):
+    def __init__(self, input_dim, hidden_layers, z_dims, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=True, normalize=(0, 1)):
         super(VariationalAutoEncoder, self).__init__()
         self.encoder = Encoder(input_dim, hidden_layers, z_dims, dropout)
         self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
@@ -103,7 +103,7 @@ class VariationalAutoEncoder(nn.Module):
 
 class Transformer_VariationalAutoEncoder(nn.Module):
     def __init__(self, input_dim, hidden_layers, z_dims, transformer_dim, num_heads, num_layers, dropout=0.2,
-                 num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=False, normalize=(0, 1)):
+                 num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=True, normalize=(0, 1)):
         super(Transformer_VariationalAutoEncoder, self).__init__()
 
         self.num_masked = num_masked
@@ -117,6 +117,8 @@ class Transformer_VariationalAutoEncoder(nn.Module):
                                                     dim_feedforward=4 * transformer_dim, dropout=dropout,
                                                     batch_first=True)
         self.transformer_encoder = nn.TransformerEncoder(encoder_layers, num_layers=num_layers)
+
+        self.pos_embedding = nn.Parameter(torch.randn(1, 24, transformer_dim))
 
         self.encoder = Encoder(transformer_dim * 24, hidden_layers, z_dims, dropout)
         self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
@@ -139,7 +141,7 @@ class Transformer_VariationalAutoEncoder(nn.Module):
         # Normalization
         x = (x - self.normalize_mean) / self.normalize_std
 
-        x = self.input_proj(x)
+        x = self.input_proj(x) + self.pos_embedding  # Project input to transformer dimension and add positional embedding
         x = self.transformer_encoder(x)
         x = x.contiguous().view(x.shape[0], -1)
 
