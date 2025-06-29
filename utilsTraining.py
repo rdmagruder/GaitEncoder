@@ -882,12 +882,12 @@ def get_normalized_mahalanobis_distance(patient_mu_value, healthy_mu_values):
     healthy_mu_mean = np.mean(healthy_mu_values, axis=0)
     cov_matrix = np.cov(healthy_mu_values, rowvar=False)
     # save covariance matrix to file if it doesn't exist
-    # if not os.path.exists('healthy_cov_matrix_v02.npy'):
+    if not os.path.exists('healthy_cov_matrix.npy'):
         # save covariance matrix to file
-    # np.save('healthy_cov_matrix_v02.npy', cov_matrix)
+        np.save('healthy_cov_matrix.npy', cov_matrix)
     # save mean to file if it doesn't exist
-    # if not os.path.exists('healthy_mean_mu_v02.npy'):
-    # np.save('healthy_mean_mu_v02.npy', healthy_mu_mean)
+    if not os.path.exists('healthy_mean_mu.npy'):
+        np.save('healthy_mean_mu.npy', healthy_mu_mean)
     # Invert the covariance matrix (pseudoinverse handles singularity)
     inv_cov = np.linalg.pinv(cov_matrix)
 

@@ -16,6 +16,7 @@ from scipy.stats import pearsonr
 import copy
 from utilsUniversalDatasets import makeSubsetLoaders
 import os
+import random
 
 
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
@@ -286,7 +287,84 @@ def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, me
 
     return fig
 
+def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Deviation from Mean Unimpaired", method="VAE"):
+    metadata = pd.read_csv(path_to_metadata_csv)
+    metadata = metadata.drop_duplicates(subset="ID", keep="first").set_index("ID")
 
+    # Convert dictionaries to DataFrame
+    data = []
+    for patient_id, values in healthy_dict.items():
+        data.append(["Healthy", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
+    for patient_id, values in DM_dict.items():
+        data.append(["DM", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
+
+    df_melted = pd.DataFrame(data, columns=["Condition", "Deviation from Mean Unimpaired", "Gait Speed", "TFT TUG"])
+
+    # Compute summary stats
+    summary = df_melted.groupby("Condition")[metric].agg(["mean", "std", "count"]).reset_index()
+    summary["SE"] = summary["std"] / np.sqrt(summary["count"])
+
+    # Ensure correct ordering of conditions
+    condition_order = ["Healthy", "DM"]
+    summary = summary.set_index("Condition").loc[condition_order].reset_index()
+
+    # Create figure
+    fig, ax = plt.subplots(figsize=(8, 8))
+    for _, row in summary.iterrows():
+        condition = row["Condition"]
+        x = condition_order.index(condition)
+        y = row["mean"]
+        std = row["std"]
+        ax.plot([x, x], [y - std, y + std], color='black', linewidth=3)
+        ax.plot([x - .15, x + .15], [y, y], color='black', linewidth=3)
+
+    # Strip plot
+    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=0.6, hue="Condition",
+                  palette=["#43d1ad", "#b4656f"], ax=ax, dodge=False, order=condition_order)
+
+    if metric == "Deviation from Mean Unimpaired":
+        title = "Gait Impairment"
+    else:
+        title = metric
+    # Labels and formatting
+    ax.set_title(f"Zero-Shot {title} of Myotonic Dystrophy", fontsize=24)
+    ax.set_ylabel(f"{metric}", fontsize=24)
+    ax.set_xlabel(None)
+    ax.set_xticks(range(2))
+    ax.set_xticklabels(condition_order)
+    ax.set_xlim(-0.3, 1.3)
+    ax.grid(False, axis='y')
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.tick_params(axis='y', which='major', labelsize=20)
+    ax.tick_params(axis='x', which='major', labelsize=24)
+
+    # Perform one-sided t-tests: Healthy vs FSHD and Healthy vs DM
+    healthy_values = df_melted[df_melted["Condition"] == "Healthy"][metric]
+    DM_values = df_melted[df_melted["Condition"] == "DM"][metric]
+
+    if metric == "Gait Speed":
+        alternative = 'greater'
+    else:
+        alternative = 'less'
+
+
+    # Healthy vs DM
+    t_stat_healthy_DM, p_val_healthy_DM = stats.ttest_ind(healthy_values, DM_values, alternative=alternative)
+    print("Healthy vs DM:")
+    print(f"t-value: {t_stat_healthy_DM:.4f}, p-value: {p_val_healthy_DM:.4f}")
+    print("Significant:", p_val_healthy_DM < 0.05)
+
+    # Add significance bars
+    y_max = df_melted[metric].max()
+    y_offset = y_max * 0.05  # Offset for bars
+
+    if p_val_healthy_DM < 0.05:
+        ax.text(0.5, y_max *1.03, "*", ha='center', va='bottom', fontweight='bold', fontsize=24)
+        ax.plot([0, 1], [y_max *1.05, y_max *1.05], color='black', lw=3)
+
+    plt.show()
+    return fig
 
 def plot_TFT_vs_distances(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv,
                           title="GIS Across Muscular Dystrophies"):
@@ -454,6 +532,11 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
     """
     Fine-tunes a VAE+classifier per fold and evaluates a new SVM in the updated latent space (mu).
     """
+    seed = 42
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
     X_all, y_all, ids_all = [], [], []
 
@@ -483,6 +566,13 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
 
 
         save_path = f"{save_base_path}_fold{fold_idx + 1}.pth"
+
+        seed = 42
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
         # load the vae with the save_path if it exists for this fold
         if os.path.exists(save_path):
             print(f"Loading existing model from {save_path}")

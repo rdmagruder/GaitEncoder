@@ -167,11 +167,11 @@ def sweep():
     normalization_params = (mean, std)
 
     # Create the model
-    # model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
-    #                                        num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression, normalize=normalization_params).to(device)
-    model = uModels.Transformer_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, wandb.config.transformer_dims,
-                                             wandb.config.transformer_heads, wandb.config.transformer_layers, dropout=dropout,
-                                             num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression, normalize=normalization_params,).to(device)
+    model = uModels.VariationalAutoEncoder(input_dim, hidden_layers, z_dims, dropout=dropout,
+                                           num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression, normalize=normalization_params).to(device)
+    # model = uModels.Transformer_VariationalAutoEncoder(input_dim, hidden_layers, z_dims, wandb.config.transformer_dims,
+    #                                          wandb.config.transformer_heads, wandb.config.transformer_layers, dropout=dropout,
+    #                                          num_masked=joint_masks, timepoint_mask=timepoint_masks, use_gs_regressor=use_regression, normalize=normalization_params,).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     # Train the model
@@ -211,6 +211,43 @@ def sweep():
 
     # Clean up
     torch.cuda.empty_cache()
+# %%
+sweep_config = {
+    'method': 'grid',
+    'metric': {
+        'name': 'val_MAE',
+        'goal': 'minimize'
+    },
+
+    'parameters': {
+        'hidden_layers': {
+            'values': [[256, 128], [512, 256, 128]]
+        },
+        'z_dims': {'value': 4},
+
+        'dropout': {'value': .1},
+        'joint_masks': {'value': 0},
+        'timepoint_masks': {'value': 0},
+
+        'alpha': {'value': 4}, # Weight for reconstruction loss
+        'beta': {'value': 1}, # Weight for KL divergence
+        'gamma': {'values': [1, 2]}, # Weight for gait speed loss
+        'use_regression': {'value': True},
+
+        'num_epochs': {'value': 400},
+        'learning_rate': {'values': [5e-4, 3e-4, 1e-4]},
+        'weight_decay': {'value': 1e-6},
+
+        # 'transformer_dims': {'values': [16, 32, 64]},
+        # 'transformer_heads': {'values': [1, 2, 4]},
+        # 'transformer_layers': {'values': [1, 2, 4]},
+    }
+}
+sweep_id = wandb.sweep(sweep_config, project='VAE-mu-Sweeps')
+
+
+# %% Run the sweep
+wandb.agent(sweep_id, function=sweep)
 
 # # %%
 # sweep_config = {
@@ -435,40 +472,40 @@ def sweep():
 #
 # # %% Run the sweep
 # wandb.agent(sweep_id, function=sweep)
-
-# %%
-sweep_config = {
-    'method': 'grid',
-    'metric': {
-        'name': 'val_MAE',
-        'goal': 'minimize'
-    },
-
-    'parameters': {
-        'hidden_layers': {
-            'value': [256, 128]
-        },
-        'z_dims': {'value': 16},
-
-        'dropout': {'value': .2},
-        'joint_masks': {'value': 0},
-        'timepoint_masks': {'values': [.1, .2]},
-
-        'alpha': {'value': 8}, # Weight for reconstruction loss
-        'beta': {'value': 1}, # Weight for KL divergence
-        'gamma': {'values': [2, 4]}, # Weight for gait speed loss
-        'use_regression': {'value': True},
-
-        'num_epochs': {'value': 400},
-        'learning_rate': {'values': [1e-4, 7e-5, 5e-5]},
-        'weight_decay': {'value': 1e-6},
-
-        'transformer_dims': {'value': 32},
-        'transformer_heads': {'values': [1, 2]},
-        'transformer_layers': {'values': [1, 2]},
-    }
-}
-sweep_id = wandb.sweep(sweep_config, project='VAE-mu-Sweeps')
-
-# %% Run the sweep
-wandb.agent(sweep_id, function=sweep)
+#
+# # %%
+# sweep_config = {
+#     'method': 'grid',
+#     'metric': {
+#         'name': 'val_MAE',
+#         'goal': 'minimize'
+#     },
+#
+#     'parameters': {
+#         'hidden_layers': {
+#             'value': [256, 128]
+#         },
+#         'z_dims': {'value': 16},
+#
+#         'dropout': {'value': .2},
+#         'joint_masks': {'value': 0},
+#         'timepoint_masks': {'values': [.1, .2]},
+#
+#         'alpha': {'value': 8}, # Weight for reconstruction loss
+#         'beta': {'value': 1}, # Weight for KL divergence
+#         'gamma': {'values': [2, 4]}, # Weight for gait speed loss
+#         'use_regression': {'value': True},
+#
+#         'num_epochs': {'value': 400},
+#         'learning_rate': {'values': [1e-4, 7e-5, 5e-5]},
+#         'weight_decay': {'value': 1e-6},
+#
+#         'transformer_dims': {'value': 32},
+#         'transformer_heads': {'values': [1, 2]},
+#         'transformer_layers': {'values': [1, 2]},
+#     }
+# }
+# sweep_id = wandb.sweep(sweep_config, project='VAE-mu-Sweeps')
+#
+# # %% Run the sweep
+# wandb.agent(sweep_id, function=sweep)

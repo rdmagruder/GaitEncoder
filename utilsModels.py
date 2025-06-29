@@ -5,6 +5,13 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
 
+class LinearClassifier(nn.Module):
+    def __init__(self, input_dim, output_dim):
+        super(LinearClassifier, self).__init__()
+        self.fc = nn.Linear(input_dim, output_dim)
+
+    def forward(self, x):
+        return self.fc(x)
 
 class Encoder(nn.Module):
     def __init__(self, input_dim, hidden_layers, latent_dim, dropout=0.2):

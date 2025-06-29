@@ -373,118 +373,75 @@ def compute_stats(surgical_rmse, z_rmse_surgery, z_rmse_foundational, dataset_ta
     plt.show()
 
 def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, dataset_tag="Training"):
-    # distance metric will be "RMSE" or "MAE"
-    # Collect patient IDs that are common across both dicts
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from scipy import stats
+
+    # --- 1. Paired T-Test ---
     patient_ids = set(surgical_rmse.keys()) & set(z_rmse_foundational.keys())
+    paired_surgical = np.array([surgical_rmse[pid] for pid in patient_ids])
+    paired_foundational = np.array([z_rmse_foundational[pid] for pid in patient_ids])
 
-    # Extract corresponding RMSE values
-    paired_surgical_rmse = np.array([surgical_rmse[pid] for pid in patient_ids])
-    paired_z_rmse_foundational = np.array([z_rmse_foundational[pid] for pid in patient_ids])
+    t_stat, p_value = stats.ttest_rel(paired_foundational, paired_surgical, alternative='less')
+    corrected_alpha = 0.05 / 1  # Bonferroni correction for 1 comparison
 
-    # Perform paired t-test (one-sided)
-    t_stat, p_value = stats.ttest_rel(paired_z_rmse_foundational, paired_surgical_rmse, alternative='less')
+    print(f"Paired T-Test: t = {t_stat:.4f}, p = {p_value:.4f} | Bonferroni alpha = {corrected_alpha:.4f}")
+    significant = p_value < corrected_alpha
 
-    print(f"Paired T-Test (Foundational Model vs Surgery): t-statistic = {t_stat:.4f}, p-value = {p_value:.4f}")
-
-    # Apply Bonferroni correction for multiple comparisons
-    alpha = 0.05
-    corrected_alpha = alpha / 1  # One comparison
-    print(f"Bonferroni-corrected alpha: {corrected_alpha:.4f}")
-
-    if p_value < corrected_alpha:
-        print(f"Foundational Model has significantly lower {distance_metric} than Surgery Control.")
-    else:
-        print("No significant reduction for Foundational Model.")
-
-    patient_ids = set(surgical_rmse.keys()) & set(z_rmse_foundational.keys())
-
+    # --- 2. Create Melted DataFrame ---
     df = pd.DataFrame({
         "Patient ID": list(patient_ids),
-        "Average Surgery": [surgical_rmse[pid] for pid in patient_ids],
-        "Foundational Model": [z_rmse_foundational[pid] for pid in patient_ids]
+        "Average Effect \nof Surgery": [surgical_rmse[pid] for pid in patient_ids],
+        "VAE-based \nPrediction": [z_rmse_foundational[pid] for pid in patient_ids]
     })
-
-    # Melt the DataFrame into long format for Seaborn
     df_melted = df.melt(id_vars=["Patient ID"], var_name="Method", value_name=distance_metric)
 
-    # Set Seaborn style
-    sns.set_style("whitegrid")
+    # --- 3. Cross-Style Strip Plot with Density-Scaled Width ---
+    fig, ax1 = plt.subplots(figsize=(6.5, 8))
+    sns.set_style("white")
 
-    # Create the violin plot
-    plt.figure(figsize=(8, 6))
-    sns.violinplot(x="Method", y=distance_metric, data=df_melted, inner_kws=dict(box_width=15, whis_width=2, color=".7"),
-                   hue="Method", palette=["blue", "red"], legend=False, alpha=0.7)
-
-    # Add individual points (stripplot) on top of violin plot
-    # sns.stripplot(x="Method", y="RMSE", data=df_melted
-
-    # Customize the plot
-    plt.title(f"{distance_metric} Distribution for Surgical Control vs Foundational Model: {dataset_tag}", fontsize=14)
-    plt.ylabel("RMSE", fontsize=12)
-    plt.xlabel("Method", fontsize=12)
-    plt.xticks(fontsize=10)
-    plt.grid(axis='y', linestyle='--', alpha=0.6)
-    plt.show()
-
-    # --- 3rd Plot: Cross-Style Strip Plot with Density-Scaled Width ---
     summary = df_melted.groupby("Method")[distance_metric].agg(["mean", "std", "count"]).reset_index()
+    summary["SE"] = summary["std"] / np.sqrt(summary["count"])
+    scaled_widths = dict(zip(summary["Method"], 0.4 * summary["SE"]))
 
-    # Compute standard error for each method
-    summary["SE"] = summary["std"] / np.sqrt(summary["count"])  # Assuming 'count' column exists
-
-    # Set width as 25% of the SE
-    scaled_widths = dict(zip(summary["Method"], 0.25 * summary["SE"]))
-
-    # Create figure
-    plt.figure(figsize=(8, 6))
-
-    # Add cross bars with SE-based width
     for _, row in summary.iterrows():
         method = row["Method"]
-        width = scaled_widths[method]  # Extract width
-
-        x = list(summary["Method"]).index(method)  # Convert method to an integer index
+        width = scaled_widths[method]
+        x = list(summary["Method"]).index(method)
         y = row["mean"]
         std = row["std"]
+        ax1.plot([x, x], [y - std, y + std], color='black', linewidth=3)
+        ax1.plot([x - width / 2, x + width / 2], [y, y], color='black', linewidth=3)
 
-        # Vertical line (mean ± std)
-        plt.plot([x, x], [y - std, y + std], color='black', linewidth=2)
+    sns.stripplot(x="Method", y=distance_metric, data=df_melted, jitter=0.1, alpha=0.6, hue="Method",
+                  palette=["#ffd151", "#390040"], dodge=False, ax=ax1)
 
-        # Horizontal line (width = 25% of SE)
-        plt.plot([x - width / 2, x + width / 2], [y, y], color='black', linewidth=2)
+    ax1.set_title("Hip Replacement Outcome Prediction", fontsize=24)
+    ax1.set_ylabel(f"Kinematic {distance_metric} (deg)", fontsize=24)
+    ax1.set_xticks([0, 1])
+    ax1.set_xlim(-0.5, 1.3)
+    ax1.set_xticklabels(['Average Effect \nof Surgery', 'VAE-based \nPrediction'], fontsize=24)
+    ax1.grid(False, axis='y')
+    ax1.set_ylim(None, df_melted[distance_metric].max() * 1.1)
 
-    sns.stripplot(x="Method", y=distance_metric, data=df_melted, jitter=True, alpha=0.6, hue="Method",
-                  palette=["blue", "red"])
+    if significant:
+        ymax = df_melted[distance_metric].max()
+        ax1.text(0.5, ymax * 1.03, "*", ha='center', va='bottom', fontweight='bold', fontsize=24)
+        ax1.plot([0, 1], [ymax * 1.05, ymax * 1.05], color='black', lw=3)
 
-    # Styling
-    plt.title(f"Cross-Style {distance_metric} Distribution for Surgical Control vs Foundational Model: {dataset_tag}", fontsize=14)
-    plt.ylabel(distance_metric, fontsize=12)
-    plt.xlabel("Method", fontsize=12)
-    plt.xticks([0, 1], ["Average Surgery", "Foundational Model"], fontsize=10)
-    plt.grid(axis='y', linestyle='--', alpha=0.6)
-    sns.despine(trim=True)
+    ax1.spines['top'].set_visible(False)
+    ax1.spines['right'].set_visible(False)
+    ax1.set_xlabel(None)
+    ax1.tick_params(axis='y', labelsize=20)
+    ax1.tick_params(axis='x', labelsize=24)
 
-    max_y = df_melted[distance_metric].max()
-
-    # Significance threshold line position (10% higher than max)
-    bar_height = max_y * 1.1
-
-    if p_value < corrected_alpha:
-        # Draw the bar and add the asterisk
-        x1, x2 = 0, 1  # Positions of "Average Surgery" and "Foundational Model"
-        plt.plot([x1, x1, x2, x2], [bar_height, bar_height + 0.02 * max_y, bar_height + 0.02 * max_y, bar_height],
-                 color='black', lw=1.5)
-        plt.text((x1 + x2) / 2, bar_height + 0.04 * max_y, "*", ha='center', va='bottom', fontsize=14,
-                 fontweight='bold')
-        significance = True
-    else:
-        significance = False
-
-    # Show plot
     plt.tight_layout()
     plt.show()
 
-    return df_melted, significance
+    return df_melted, significant
+
 
 # Predicting recon with SVD
 def predict_recon_SVD(zTransistor, zOptim, gait_components, pre_avg_data, post_avg_data, device, epochs, all_joints, desired_joints, verbose=False):

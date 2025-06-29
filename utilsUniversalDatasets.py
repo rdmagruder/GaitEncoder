@@ -61,7 +61,7 @@ def load_subject_data(subject_folder):
     return dataframe, metadata
 
 
-def load_dataset(dataset_path, joint_names):
+def load_dataset(dataset_path, joint_names, split_on_off_states=False):
     # Initialize a defaultdict to group data by patientId
     patient_data = defaultdict(lambda: {"features": [], "metadata": [], "masks": []})
 
@@ -75,6 +75,10 @@ def load_dataset(dataset_path, joint_names):
                 # Load subject data
                 features, metadata = load_subject_data(subject_path)
                 patient_id = metadata['patientId'].iloc[0]
+
+                if split_on_off_states:
+                    prepost = metadata['prepost'].iloc[0]
+                    patient_id = f"{patient_id}_{prepost}"
 
                 # Remove unwanted columns from features
                 keep_columns = [col for col in features.columns if col not in exclude_columns]
@@ -487,6 +491,78 @@ def makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size
         if not metadata:
             raise ValueError("No matching patient data found.")
         full_metadata = pd.concat(metadata, ignore_index=True)
+        return CustomDataset(features, full_metadata, masks)
+
+    # Build train and val datasets
+    train_dataset = collect_subset(train_ids)
+    val_dataset = collect_subset(val_ids)
+
+    # Build samplers (weighted by patient stride counts)
+    train_patient_ids = train_dataset.metadata['patientId'].values
+    unique_ids, counts = np.unique(train_patient_ids, return_counts=True)
+    weights_by_patient = {pid: 1.0 / count for pid, count in zip(unique_ids, counts)}
+    sample_weights = [weights_by_patient[pid] for pid in train_patient_ids]
+
+    train_sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+
+    # Dataloaders
+    train_loader = DataLoader(train_dataset,
+                              batch_size=batch_size,
+                              sampler=train_sampler,
+                              collate_fn=custom_collate_fn,
+                              pin_memory=True)
+
+    val_loader = DataLoader(val_dataset,
+                            batch_size=batch_size,
+                            shuffle=False,
+                            collate_fn=custom_collate_fn,
+                            pin_memory=True)
+
+    return train_loader, val_loader
+
+def makeLOSO_Loaders(dataset_paths, joint_names, LOSO_id, batch_size=64):
+    """
+    Create train and validation DataLoaders using patient ID subsets.
+
+    Args:
+        dataset_paths (list of str): Paths to patient folders.
+        joint_names (list of str): Joint names to include.
+        train_ids (list of str): Patient IDs for training set.
+        val_ids (list of str): Patient IDs for validation set.
+        batch_size (int): Batch size for DataLoaders.
+
+    Returns:
+        train_loader, val_loader
+    """
+
+    # collect all but LOSO_id for training
+    train_ids = []
+    val_ids = []
+    for dataset_path in dataset_paths:
+        patient_data = load_dataset(dataset_path, joint_names, split_on_off_states=True)
+        for pid in patient_data.keys():
+            if pid != LOSO_id:
+                train_ids.append(pid)
+            else:
+                val_ids.append(pid)
+
+    def collect_subset(ids):
+        features, metadata, masks = [], [], []
+        for dataset_path in dataset_paths:
+            patient_data = load_dataset(dataset_path, joint_names, split_on_off_states=True)
+            for pid in ids:
+                if pid in patient_data:
+                    data = patient_data[pid]
+                    features.append(data["features"])
+                    metadata.append(data["metadata"])
+                    masks.append(data["mask"])
+        # check if there is single unique patient in ids
+        if len(features) == 0 or len(metadata) == 0 or len(masks) == 0:
+            raise ValueError(f"No data found for patients: {ids}")
+        if len(set(ids)) > 1:
+            full_metadata = pd.concat(metadata, ignore_index=True)
+        else:
+            full_metadata = metadata[0].reset_index(drop=True)
         return CustomDataset(features, full_metadata, masks)
 
     # Build train and val datasets
