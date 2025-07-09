@@ -13,6 +13,19 @@ class LinearClassifier(nn.Module):
     def forward(self, x):
         return self.fc(x)
 
+class NonLinearClassifier(nn.Module):
+    def __init__(self, input_dim, output_dim):
+        super(NonLinearClassifier, self).__init__()
+        self.model = nn.Sequential(
+            nn.Linear(input_dim, 8),
+            nn.ReLU(),
+            nn.Dropout(p=0.1),
+            nn.Linear(8, output_dim)
+        )
+
+    def forward(self, x):
+        return self.model(x)
+
 class Encoder(nn.Module):
     def __init__(self, input_dim, hidden_layers, latent_dim, dropout=0.2):
         super(Encoder, self).__init__()

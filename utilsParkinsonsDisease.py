@@ -23,6 +23,7 @@ import gc
 import random
 import os
 import copy
+from statsmodels.miscmodels.ordinal_model import OrderedModel
 
 
 # Get mu values (latent space representations) and pre/post labels
@@ -134,7 +135,15 @@ def get_prepost_mu_values(vae, data_loader, device):
     common_patients = set(off_mu_avg.keys()).intersection(on_mu_avg.keys())
     return {patient_id: (off_mu_avg[patient_id], on_mu_avg[patient_id]) for patient_id in common_patients}
 
+
 def get_prepost_mu_strides(vae, data_loader, device):
+    """
+    Returns a dict where each key is the base patient ID (no _on or _off),
+    and each value is a tuple: (list of OFF mus or [], list of ON mus or []).
+    """
+    from collections import defaultdict
+    import torch
+
     vae.eval()
     off_mu_values = defaultdict(list)
     on_mu_values = defaultdict(list)
@@ -149,17 +158,82 @@ def get_prepost_mu_strides(vae, data_loader, device):
         for i in range(len(metadata)):
             patient_id = metadata[i]['patientId']
             mu_i = mu[i].cpu().numpy()
-            if metadata[i]['prepost'] == 'off':
+
+            if metadata[i]['prepost'].lower() == 'off':
                 off_mu_values[patient_id].append(mu_i)
             else:
                 on_mu_values[patient_id].append(mu_i)
 
-    # Only include patients with both pre and post stride-level mus
-    common_patients = set(off_mu_values.keys()).intersection(on_mu_values.keys())
+    # Union of all patients
+    all_patients = set(off_mu_values.keys()).union(on_mu_values.keys())
+
     return {
-        pid: (off_mu_values[pid], on_mu_values[pid])
-        for pid in common_patients
+        pid: (
+            off_mu_values.get(pid, []),
+            on_mu_values.get(pid, [])
+        )
+        for pid in all_patients
     }
+
+
+def get_prepost_mu_strides_as_flat_dict(vae, data_loader, device):
+    """
+    Returns a dict with keys like '12345_OFF' and '12345_ON',
+    each containing a list of stride-level μ vectors.
+    This is compatible with patient_dict that separates ON/OFF by key.
+    """
+    vae.eval()
+    mu_by_condition = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            base_id = metadata[i]['patientId']
+            condition = metadata[i]['prepost'].lower()  # should be 'on' or 'off'
+            full_id = f"{base_id}_{condition.upper()}"  # e.g., '12345_ON'
+            mu_by_condition[full_id].append(mu[i].cpu().numpy())
+
+    return dict(mu_by_condition)
+
+def get_avg_mu_by_condition(vae, data_loader, device):
+    """
+    Returns a dict with keys like '12345_OFF' and '12345_ON',
+    where each value is the average μ vector across all strides
+    for that patient-condition.
+    """
+    from collections import defaultdict
+    import numpy as np
+
+    vae.eval()
+    mu_by_condition = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            base_id = metadata[i]['patientId']
+            condition = metadata[i]['prepost'].lower()  # 'on' or 'off'
+            full_id = f"{base_id}_{condition.upper()}"  # e.g., '12345_ON'
+            mu_by_condition[full_id].append(mu[i].cpu().numpy())
+
+    # Compute average μ per condition
+    avg_mu_dict = {
+        pid_cond: np.mean(mu_list, axis=0)
+        for pid_cond, mu_list in mu_by_condition.items()
+        if len(mu_list) > 0
+    }
+
+    return avg_mu_dict
+
 
 # Calculate the distance between on and off states to healthy control group
 def calculate_distance_to_healthy(healthy_mu, prepost_mu_dict, normalized=True):
@@ -284,6 +358,114 @@ def add_metadata_separate_updrs(patient_dict, file_path):
 
     return patient_dict
 
+def add_metadata_separate_updrs_v2(patient_dict, file_path):
+    """
+    Returns a new dict with keys like 'SUB01_on' and 'SUB01_off'.
+    Each contains [distance_to_healthy, UPDRS-II-walking, UPDRS-III-walking, UPDRS-II, UPDRS-III]
+    Handles missing values (e.g. '-') by inserting None.
+    """
+    metadata_PD = pd.read_excel(file_path)
+    metadata_PD['ID'] = metadata_PD['ID'].astype(str)
+
+    new_patient_dict = {}
+
+    for base_id, (off_distances, on_distances) in patient_dict.items():
+        patient_meta = metadata_PD[metadata_PD['ID'] == str(base_id)]
+
+        if patient_meta.empty:
+            print(f"Warning: No metadata found for patient {base_id}")
+            continue
+
+        # Utility to safely extract and convert UPDRS values
+        def get_val(key):
+            try:
+                val = patient_meta[key].values[0]
+                if isinstance(val, str) and val.strip() == '-':
+                    return None
+                if pd.isna(val):
+                    return None
+                return int(val)
+            except:
+                return None
+
+        # Assign ON condition
+        if on_distances:
+            new_patient_dict[f"{base_id}_on"] = [
+                on_distances,  # distances to healthy (list of stride-level)
+                get_val('ON - UPDRS-II - walking'),
+                get_val('ON - UPDRS-III - walking'),
+                get_val('ON - UPDRS-II'),
+                get_val('ON - UPDRS-III')
+            ]
+
+        # Assign OFF condition
+        if off_distances:
+            new_patient_dict[f"{base_id}_off"] = [
+                off_distances,
+                get_val('OFF - UPDRS-II - walking'),
+                get_val('OFF - UPDRS-III - walking'),
+                get_val('OFF - UPDRS-II'),
+                get_val('OFF - UPDRS-III')
+            ]
+
+    return new_patient_dict
+
+def add_metadata_to_mu_dict(mu_dict, file_path):
+    """
+    Takes in a dict where keys are base patient IDs and values are (off_mu_list, on_mu_list).
+    Returns a new dict with keys like 'SUB01_on' and 'SUB01_off'.
+    Each contains [mu_list, UPDRS-II-walking, UPDRS-III-walking, UPDRS-II, UPDRS-III]
+    Handles missing values (e.g. '-') by inserting None.
+    """
+    import pandas as pd
+
+    metadata_PD = pd.read_excel(file_path)
+    metadata_PD['ID'] = metadata_PD['ID'].astype(str)
+
+    new_patient_dict = {}
+
+    for base_id, (off_mu_list, on_mu_list) in mu_dict.items():
+        patient_meta = metadata_PD[metadata_PD['ID'] == str(base_id)]
+
+        if patient_meta.empty:
+            print(f"Warning: No metadata found for patient {base_id}")
+            continue
+
+        # Utility to safely extract and convert UPDRS values
+        def get_val(key):
+            try:
+                val = patient_meta[key].values[0]
+                if isinstance(val, str) and val.strip() == '-':
+                    return None
+                if pd.isna(val):
+                    return None
+                return int(val)
+            except:
+                return None
+
+        # Assign ON condition
+        if on_mu_list:
+            new_patient_dict[f"{base_id}_on"] = [
+                on_mu_list,  # list of μ vectors
+                get_val('ON - UPDRS-II - walking'),
+                get_val('ON - UPDRS-III - walking'),
+                get_val('ON - UPDRS-II'),
+                get_val('ON - UPDRS-III')
+            ]
+
+        # Assign OFF condition
+        if off_mu_list:
+            new_patient_dict[f"{base_id}_off"] = [
+                off_mu_list,
+                get_val('OFF - UPDRS-II - walking'),
+                get_val('OFF - UPDRS-III - walking'),
+                get_val('OFF - UPDRS-II'),
+                get_val('OFF - UPDRS-III')
+            ]
+
+    return new_patient_dict
+
+
 # Plot the distance to healthy control group compared to the change in UPDRS scores (ON - OFF)
 def plot_distance_vs_UPDRS(patient_dict, title="Change in Distance to Healthy vs. Change in UPDRS Scores"):
     # Calculate the changes in UPDRS scores (ON - OFF)
@@ -365,6 +547,130 @@ def plot_off_distance_vs_updrs(patient_dict, title="Off-Distance to Healthy vs. 
     plt.tight_layout()
     plt.show()
 
+def plot_off_distance_vs_updrs_v2(patient_dict, title="Off-Distance to Healthy vs. Off-Medication UPDRS"):
+    """
+    Plots the OFF-medication UPDRS scores against the OFF-medication distance to healthy.
+    Expects patient_dict keys like 'SUB01_off' and values formatted as:
+        [distances, UPDRS-II walking, UPDRS-III walking, UPDRS-II, UPDRS-III]
+    """
+    # Only include 'off' condition entries
+    data = {
+        "OFF Distance to Healthy": [],
+        "UPDRS-II - walking (OFF)": [],
+        "UPDRS-III - walking (OFF)": [],
+        "UPDRS-II (OFF)": [],
+        "UPDRS-III (OFF)": []
+    }
+
+    for patient_id, values in patient_dict.items():
+        if not patient_id.endswith("_off"):
+            continue
+
+        distances = values[0]
+        if distances is None:
+            continue
+
+        avg_distance = np.mean(distances)
+        data["OFF Distance to Healthy"].append(avg_distance)
+        data["UPDRS-II - walking (OFF)"].append(values[1])
+        data["UPDRS-III - walking (OFF)"].append(values[2])
+        data["UPDRS-II (OFF)"].append(values[3])
+        data["UPDRS-III (OFF)"].append(values[4])
+
+    df = pd.DataFrame(data).dropna()
+
+    updrs_categories = [
+        "UPDRS-II (OFF)",
+        "UPDRS-III (OFF)",
+        "UPDRS-II - walking (OFF)",
+        "UPDRS-III - walking (OFF)"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(
+            x=df[category],
+            y=df["OFF Distance to Healthy"],
+            ax=axes[i],
+            scatter_kws={"s": 50},
+            line_kws={"color": "green"}
+        )
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("OFF Distance to Healthy")
+        axes[i].set_title(f"{category} vs. Distance")
+
+        r, p_value = pearsonr(df[category], df["OFF Distance to Healthy"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+# plot the on distance vs UPDRS scores v2
+def plot_on_distance_vs_updrs_v2(patient_dict, title="On-Distance to Healthy vs. On-Medication UPDRS"):
+    """
+    Plots the ON-medication UPDRS scores against the ON-medication distance to healthy.
+    Expects patient_dict keys like 'SUB01_on' and values formatted as:
+        [distances, UPDRS-II walking, UPDRS-III walking, UPDRS-II, UPDRS-III]
+    """
+    # Only include 'on' condition entries
+    data = {
+        "ON Distance to Healthy": [],
+        "UPDRS-II - walking (ON)": [],
+        "UPDRS-III - walking (ON)": [],
+        "UPDRS-II (ON)": [],
+        "UPDRS-III (ON)": []
+    }
+
+    for patient_id, values in patient_dict.items():
+        if not patient_id.endswith("_on"):
+            continue
+
+        distances = values[0]
+        if distances is None:
+            continue
+
+        avg_distance = np.mean(distances)
+        data["ON Distance to Healthy"].append(avg_distance)
+        data["UPDRS-II - walking (ON)"].append(values[1])
+        data["UPDRS-III - walking (ON)"].append(values[2])
+        data["UPDRS-II (ON)"].append(values[3])
+        data["UPDRS-III (ON)"].append(values[4])
+
+    df = pd.DataFrame(data).dropna()
+
+    updrs_categories = [
+        "UPDRS-II (ON)",
+        "UPDRS-III (ON)",
+        "UPDRS-II - walking (ON)",
+        "UPDRS-III - walking (ON)"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(
+            x=df[category],
+            y=df["ON Distance to Healthy"],
+            ax=axes[i],
+            scatter_kws={"s": 50},
+            line_kws={"color": "green"}
+        )
+        axes[i].set_xlabel(category)
+        axes[i].set_ylabel("ON Distance to Healthy")
+        axes[i].set_title(f"{category} vs. Distance")
+
+        r, p_value = pearsonr(df[category], df["ON Distance to Healthy"])
+        axes[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                            fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
 
 def plot_on_distance_vs_updrs(patient_dict, title="On-Distance to Healthy vs. On-Medication UPDRS"):
     """
@@ -404,6 +710,208 @@ def plot_on_distance_vs_updrs(patient_dict, title="On-Distance to Healthy vs. On
     plt.tight_layout()
     plt.show()
 
+# plot both on and off distance vs updrs v2
+def plot_both_on_off_distance_vs_updrs_v2(patient_dict, title="Distance to Healthy vs. UPDRS (ON + OFF Combined)"):
+    # Initialize combined lists
+    data = {
+        "Distance to Healthy": [],
+        "UPDRS-II - walking": [],
+        "UPDRS-III - walking": [],
+        "UPDRS-II": [],
+        "UPDRS-III": []
+    }
+
+    for patient_id, values in patient_dict.items():
+        distances = values[0]
+        if distances is None:
+            continue
+        avg_distance = np.mean(distances)
+
+        # Add ON or OFF data — doesn't matter for this plot
+        data["Distance to Healthy"].append(avg_distance)
+        data["UPDRS-II - walking"].append(values[1])
+        data["UPDRS-III - walking"].append(values[2])
+        data["UPDRS-II"].append(values[3])
+        data["UPDRS-III"].append(values[4])
+
+    df = pd.DataFrame(data).dropna()
+
+    updrs_categories = [
+        "UPDRS-II",
+        "UPDRS-III",
+        "UPDRS-II - walking",
+        "UPDRS-III - walking"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    if len(updrs_categories) == 1:
+        axes = [axes]  # if only 1 plot
+
+    for i, category in enumerate(updrs_categories):
+        sns.regplot(
+            x=df[category],
+            y=df["Distance to Healthy"],
+            ax=axes.flat[i],
+            scatter_kws={"s": 50},
+            line_kws={"color": "green"}
+        )
+        axes.flat[i].set_xlabel(category)
+        axes.flat[i].set_ylabel("Distance to Healthy")
+        axes.flat[i].set_title(f"{category} vs. Distance")
+
+        r, p_value = pearsonr(df[category], df["Distance to Healthy"])
+        axes.flat[i].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
+                         fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout()
+    plt.show()
+
+def plot_LOSO_distance_vs_updrs(patient_dict, title="LOSO: Distance to Healthy vs. UPDRS"):
+    # set random seeds for reproducibility
+    seed = 42
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    # Build dataframe
+    records = []
+    for patient_id, values in patient_dict.items():
+        distances = values[0]
+        if distances is None:
+            continue
+        avg_distance = np.mean(distances)
+        records.append({
+            "subject": patient_id,
+            "Distance to Healthy": avg_distance,
+            "UPDRS-II - walking": values[1],
+            "UPDRS-III - walking": values[2],
+            "UPDRS-II": values[3],
+            "UPDRS-III": values[4]
+        })
+
+    df = pd.DataFrame(records).dropna()
+
+    updrs_categories = [
+        "UPDRS-II",
+        "UPDRS-III",
+        "UPDRS-II - walking",
+        "UPDRS-III - walking"
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        y_true_all = []
+        y_pred_all = []
+
+        for pid in df["subject"].unique():
+            df_train = df[df["subject"] != pid]
+            df_test = df[df["subject"] == pid]
+
+            if df_test.empty:
+                continue
+
+            X_train = df_train[["Distance to Healthy"]].values
+            y_train = df_train[category].values
+            X_test = df_test[["Distance to Healthy"]].values
+            y_test = df_test[category].values
+
+            model = LinearRegression()
+            model.fit(X_train, y_train)
+            y_pred = model.predict(X_test)
+
+            y_true_all.extend(y_test)
+            y_pred_all.extend(y_pred)
+
+        y_true_all = np.array(y_true_all)
+        y_pred_all = np.array(y_pred_all)
+
+        r, p = pearsonr(y_true_all, y_pred_all)
+
+        sns.regplot(x=y_true_all, y=y_pred_all, ax=axes[i],
+                    scatter_kws={"s": 50}, line_kws={"color": "green"})
+        axes[i].set_xlabel(f"True {category}")
+        axes[i].set_ylabel("Predicted")
+        axes[i].set_title(f"{category} LOSO Regression\nr = {r:.2f}, p = {p:.3f}")
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    plt.show()
+
+def regress_mu_to_updrs_multivariate_LOSO(patient_dict, title="LOSO: Multivariate Regression μ → UPDRS"):
+    # set random seeds for reproducibility
+    seed = 42
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    # Extract data
+    records = []
+    for patient_id, values in patient_dict.items():
+        mu_list = values[0]
+        if mu_list is None:
+            continue
+        avg_mu = np.mean(mu_list, axis=0)
+        records.append({
+            "subject": patient_id,
+            "mu": avg_mu,
+            "UPDRS-II - walking": values[1],
+            "UPDRS-III - walking": values[2],
+            "UPDRS-II": values[3],
+            "UPDRS-III": values[4]
+        })
+
+    df = pd.DataFrame(records).dropna()
+    mu_dim = len(df["mu"][0])
+    mu_cols = [f"mu_{i}" for i in range(mu_dim)]
+    mu_df = pd.DataFrame(df["mu"].tolist(), columns=mu_cols)
+    df = pd.concat([df.drop(columns=["mu"]), mu_df], axis=1)
+
+    updrs_targets = ["UPDRS-II", "UPDRS-III", "UPDRS-II - walking", "UPDRS-III - walking"]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, target in enumerate(updrs_targets):
+        y_true_all = []
+        y_pred_all = []
+
+        for pid in df["subject"].unique():
+            df_train = df[df["subject"] != pid]
+            df_test = df[df["subject"] == pid]
+
+            if df_test.empty:
+                continue
+
+            X_train = df_train[mu_cols].values
+            y_train = df_train[target].values
+            X_test = df_test[mu_cols].values
+            y_test = df_test[target].values
+
+            model = LinearRegression()
+            model.fit(X_train, y_train)
+            y_pred = model.predict(X_test)
+
+            y_true_all.extend(y_test)
+            y_pred_all.extend(y_pred)
+
+        y_true_all = np.array(y_true_all)
+        y_pred_all = np.array(y_pred_all)
+
+        r, p = pearsonr(y_true_all, y_pred_all)
+
+        sns.regplot(x=y_true_all, y=y_pred_all, ax=axes[i], scatter_kws={"s": 50}, line_kws={"color": "green"})
+        axes[i].set_xlabel(f"True {target}")
+        axes[i].set_ylabel(f"Predicted {target}")
+        axes[i].set_title(f"{target} LOSO Regression\nr = {r:.2f}, p = {p:.3f}")
+
+    plt.suptitle(title, fontsize=18, weight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    plt.show()
 
 def get_prepost_gait_speeds(data_loader, device):
     """
@@ -650,38 +1158,39 @@ def plot_both_on_off_distance_vs_updrs(patient_dict, title="On- and Off-Distance
     plt.show()
     return fig
 
-from statsmodels.miscmodels.ordinal_model import OrderedModel
 
 def olr_classification_DMU(patient_dict, title="LOSO OLR: Distance to Healthy vs. UPDRS"):
+
     seed = 42
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    subject_ids = list(patient_dict.keys())
-    n_subjects = len(subject_ids)
+    # Build dataframe
+    records = []
+    for patient_id, values in patient_dict.items():
+        distances = values[0]
+        if distances is None:
+            continue
+        avg_distance = np.mean(distances)
 
-    # Each subject has ON and OFF measurements, stack them
-    data = {
-        "subject": [pid for pid in subject_ids for _ in range(2)],
-        "Distance to Healthy": [patient_dict[patient_id][0][0][0] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][0][0][1] for patient_id in patient_dict.keys()],
-         "UPDRS-II - walking": [patient_dict[patient_id][1] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][2] for patient_id in patient_dict.keys()],
-        "UPDRS-III - walking": [patient_dict[patient_id][3] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][4] for patient_id in patient_dict.keys()],
-        "UPDRS-II": [patient_dict[patient_id][5] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][6] for patient_id in patient_dict.keys()],
-        "UPDRS-III": [patient_dict[patient_id][7] for patient_id in patient_dict.keys()] + [patient_dict[patient_id][8] for patient_id in patient_dict.keys()]
-    }
-    df = pd.DataFrame(data)
+        records.append({
+            "subject": patient_id,
+            "Distance to Healthy": avg_distance,
+            "UPDRS-II - walking": values[1],
+            "UPDRS-III - walking": values[2]
+        })
+
+    df = pd.DataFrame(records).dropna()
 
     updrs_categories = [
-        "UPDRS-II",
-        "UPDRS-III",
         "UPDRS-II - walking",
         "UPDRS-III - walking"
     ]
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    axes = axes.flatten()
+    fig, axes = plt.subplots(1, len(updrs_categories), figsize=(14, 6))
+    axes = np.array(axes).flatten()
 
     for i, category in enumerate(updrs_categories):
         ax = axes[i]
@@ -698,7 +1207,7 @@ def olr_classification_DMU(patient_dict, title="LOSO OLR: Distance to Healthy vs
             df_test = df_sub[df_sub["subject"] == pid]
 
             if df_test.empty:
-                continue  # just in case
+                continue
 
             model = OrderedModel(
                 df_train["score"],
@@ -708,7 +1217,7 @@ def olr_classification_DMU(patient_dict, title="LOSO OLR: Distance to Healthy vs
             res = model.fit(method="bfgs", disp=False)
 
             probs = res.model.predict(res.params, exog=df_test[["distance"]])
-            preds = np.argmax(probs, axis=1)  # Get the predicted class
+            preds = np.argmax(probs, axis=1)
 
             y_true_all.extend(df_test["score"])
             y_pred_all.extend(preds)
@@ -730,6 +1239,7 @@ def olr_classification_DMU(patient_dict, title="LOSO OLR: Distance to Healthy vs
     plt.suptitle(title, fontsize=18, weight="bold")
     plt.tight_layout(rect=[0, 0, 1, 0.97])
     plt.show()
+
 
 def lasso_leave4out_cv(data_dict, alpha=0.1):
     """
@@ -869,100 +1379,98 @@ def leave_one_out_linear_regression_and_plot(mu_dict, data_dict, title="LOSO Lin
     plt.tight_layout()
     plt.show()
 
+
+
 from sklearn.linear_model import LogisticRegression
 
-def olr_classification_mu(mu_dict, data_dict, title="LOSO Classification Mu → UPDRS", clip=False):
+def olr_classification_mu(patient_dict, title="LOSO OLR: Avg μ vs. UPDRS"):
+
     seed = 42
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    patient_ids = np.array(list(data_dict.keys()))
+    # Build dataframe
+    records = []
+    for patient_id, values in patient_dict.items():
+        mu_list = values[0]
+        if mu_list is None or len(mu_list) == 0:
+            continue
+        avg_mu = np.mean(mu_list, axis=0)
 
-    # Stack ON and OFF mus
-    mu = np.array(
-        [mu_dict[pid][0] for pid in patient_ids] + [mu_dict[pid][1] for pid in patient_ids])  # (N_samples, 20)
+        records.append({
+            "subject": patient_id,
+            "mu": avg_mu,
+            "UPDRS-II - walking": values[1],
+            "UPDRS-III - walking": values[2]
+        })
 
-    # Prepare UPDRS categories and associated indices in your data_dict
-    updrs_categories = {
-        "UPDRS-II": [5, 6], # UPDRS-II OFF and ON
-        "UPDRS-III": [7, 8], # UPDRS-III OFF and ON
-        "UPDRS-II - walking": [1, 2], # UPDRS-II walking OFF and ON
-        "UPDRS-III - walking": [3, 4] # UPDRS-III walking OFF and ON
-    }
+    # Expand μ vector into individual columns
+    df = pd.DataFrame(records).dropna()
+    mu_dim = len(df.iloc[0]["mu"])
+    mu_cols = [f"mu_{i}" for i in range(mu_dim)]
+    mu_df = pd.DataFrame(df["mu"].tolist(), columns=mu_cols)
+    df = pd.concat([df.drop(columns=["mu"]), mu_df], axis=1)
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    axes = axes.flatten()
+    updrs_categories = [
+        "UPDRS-II - walking",
+        "UPDRS-III - walking"
+    ]
 
-    for idx, (category_name, updrs_indices) in enumerate(updrs_categories.items()):
-        # Stack ON and OFF UPDRS scores for this category
-        updrs = np.array([data_dict[pid][updrs_indices[0]] for pid in patient_ids] +
-                         [data_dict[pid][updrs_indices[1]] for pid in patient_ids])
+    fig, axes = plt.subplots(1, len(updrs_categories), figsize=(14, 6))
+    axes = np.array(axes).flatten()
 
-        n_samples = mu.shape[0]
-        y_true = []
-        y_pred = []
+    for i, category in enumerate(updrs_categories):
+        ax = axes[i]
 
-        # Leave-one-out cross-validation
-        for i in range(n_samples):
-            X_train = np.delete(mu, i, axis=0)
-            y_train = np.delete(updrs, i, axis=0)
-            X_test = mu[i].reshape(1, -1)
-            y_test = updrs[i]
+        df_sub = df[["subject", category] + mu_cols].dropna()
+        df_sub = df_sub.rename(columns={category: "score"})
+        df_sub["score"] = df_sub["score"].astype(int)
 
-            # model = LinearRegression()
-            # model.fit(X_train, y_train)
-            #
-            # y_hat = model.predict(X_test)[0]
-            # clf = LogisticRegression(multi_class='multinomial', solver='lbfgs', max_iter=1000)
-            # clf.fit(X_train, y_train)
-            #
-            # y_hat = clf.predict(X_test)[0]
-            # Fit ordinal logistic regression using statsmodels
-            model = OrderedModel(y_train, X_train, distr='logit')
-            result = model.fit(method='bfgs', disp=False)
+        y_true_all = []
+        y_pred_all = []
 
-            # Predict probabilities for the left-out sample
-            probs = result.model.predict(result.params, exog=X_test)[0]
-            y_hat = np.argmax(probs)
+        for pid in df_sub["subject"].unique():
+            df_train = df_sub[df_sub["subject"] != pid]
+            df_test = df_sub[df_sub["subject"] == pid]
 
-            y_true.append(y_test)
-            y_pred.append(y_hat)
+            if df_test.empty:
+                continue
 
-        y_true = np.array(y_true)
-        y_pred = np.array(y_pred)
+            model = OrderedModel(
+                df_train["score"],
+                df_train[mu_cols],
+                distr="logit"
+            )
+            res = model.fit(method="bfgs", disp=False)
 
-        # cap the predicted score at a min of 0
-        if clip:
-            y_pred = np.clip(y_pred, 0, None)
+            probs = res.model.predict(res.params, exog=df_test[mu_cols])
+            preds = np.argmax(probs, axis=1)
 
-        bal_acc = balanced_accuracy_score(y_true, y_pred)
+            y_true_all.extend(df_test["score"])
+            y_pred_all.extend(preds)
 
-        # # Now plot like your preferred style
-        # sns.regplot(x=y_true, y=y_pred, ax=axes[idx], scatter_kws={"s": 50},
-        #             line_kws={"color": "green"})
-        # axes[idx].set_xlabel(f"True {category_name}")
-        # axes[idx].set_ylabel(f"Predicted {category_name}")
-        # axes[idx].set_title(f"LOSO Regression: {category_name}")
+        y_true_all = np.array(y_true_all)
+        y_pred_all = np.array(y_pred_all)
+        balanced_acc = balanced_accuracy_score(y_true_all, y_pred_all)
 
-        # # Calculate r and p
-        # r, p_value = pearsonr(y_true, y_pred)
-        # axes[idx].annotate(f"r = {r:.2f}\np = {p_value:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
-        #                    fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+        # Plot
+        sns.stripplot(x=y_true_all, y=y_pred_all, ax=ax, size=6, alpha=0.5, jitter=0.2, color="dodgerblue")
+        ax.plot([min(y_true_all), max(y_true_all)], [min(y_true_all), max(y_true_all)], 'k--', lw=2)
+        ax.set_xlabel(f"True {category}")
+        ax.set_ylabel(f"Predicted {category}")
+        ax.set_title(f"LOSO Ordinal Logistic: {category}")
+        ax.annotate(f"Balanced Acc = {balanced_acc:.2f}",
+                    xy=(0.05, 0.85), xycoords="axes fraction",
+                    fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
 
-        sns.stripplot(x=y_true, y=y_pred, ax=axes[idx], size=7, alpha=0.6, jitter=0.2, color="dodgerblue")
-        axes[idx].plot([min(y_true), max(y_true)], [min(y_true), max(y_true)], 'k--', lw=2)
-        axes[idx].set_xlabel(f"True {category_name}")
-        axes[idx].set_ylabel(f"Predicted {category_name}")
-        axes[idx].set_title(f"LOSO Classification: {category_name}")
-
-        axes[idx].annotate(f"Balanced Acc = {bal_acc:.2f}", xy=(0.05, 0.85), xycoords="axes fraction",
-                           fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
-
-    plt.suptitle(title, fontsize=16)
-    plt.tight_layout()
+    plt.suptitle(title, fontsize=18, weight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
     plt.show()
+
+
+
 
 def leave_one_out_predict_change(mu_dict, data_dict, title="Predicting Change in UPDRS"):
     patient_ids = np.array(list(data_dict.keys()))
@@ -1164,15 +1672,19 @@ def fine_tune_PD_LOSO(vae, classifier, train_loader, val_loader, device, num_epo
             # get class labels from PD_metadata column of 'ON - UPDRS-II - walking' or 'OFF - UPDRS-II - walking' based on patient ID ending
             class_labels = []
             for m in metadata:
-                patient_id = m['patientId']
-                # remove 'PD_' prefix
-                patient_id = patient_id.replace('PD_', '')
-                base_id = patient_id.split('_')[0]  # Extract ID before _ON/_OFF
-                condition = 'ON' if patient_id.endswith('_on') else 'OFF'
+                patient_id = m['patientId'].replace('PD_', '')
+                base_id = patient_id.split('_')[0]
+                condition = 'ON' if m['prepost'] == 'on' else 'OFF'
                 updrs_key = f"{condition} - UPDRS-{UPDRS} - walking"
-                updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
-                if updrs_score == '-':
-                    return None, None
+
+                try:
+                    updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
+                    if updrs_score == '-' or pd.isna(updrs_score):
+                        class_labels.append(None)  # mark invalid
+                    else:
+                        class_labels.append(int(updrs_score))  # safe cast
+                except (IndexError, ValueError):
+                    class_labels.append(None)
 
     # train only if there is not already a saved model
     if  os.path.exists(save_path) and os.path.exists(save_path.replace('.pth', '_classifier.pth')):
@@ -1191,8 +1703,20 @@ def fine_tune_PD_LOSO(vae, classifier, train_loader, val_loader, device, num_epo
             for param in layer.parameters():
                 param.requires_grad = True
 
-        trainable_params = list(classifier.parameters()) + [p for p in vae.parameters() if p.requires_grad]
-        optimizer = torch.optim.Adam(trainable_params, lr=1e-3, weight_decay=1e-6)
+        # trainable_params = list(classifier.parameters()) + [p for p in vae.parameters() if p.requires_grad]
+        # optimizer = torch.optim.Adam(trainable_params, lr=7e-5, weight_decay=1e-6)
+        classifier_params = list(classifier.parameters())
+        decoder_finetune_params = [p for i, layer in enumerate(vae.decoder.layers[:4]) for p in layer.parameters() if
+                                   p.requires_grad]
+        encoder_params = [p for name, p in vae.encoder.named_parameters() if
+                          ("fc_mu" in name or "fc_log_var" in name) and p.requires_grad]
+
+        # Optimizer with differential learning rates
+        optimizer = torch.optim.Adam([
+            {'params': classifier_params, 'lr': 1e-3},
+            {'params': decoder_finetune_params, 'lr': 1e-5},
+            {'params': encoder_params, 'lr': 1e-5}
+        ], weight_decay=1e-6)
 
 
         best_val_loss = np.inf
@@ -1217,7 +1741,7 @@ def fine_tune_PD_LOSO(vae, classifier, train_loader, val_loader, device, num_epo
                 for m in metadata:
                     patient_id = m['patientId'].replace('PD_', '')
                     base_id = patient_id.split('_')[0]
-                    condition = 'ON' if patient_id.endswith('_on') else 'OFF'
+                    condition = 'ON' if m['prepost'] == 'on' else 'OFF'
                     updrs_key = f"{condition} - UPDRS-{UPDRS} - walking"
 
                     try:
@@ -1300,9 +1824,8 @@ def fine_tune_PD_LOSO(vae, classifier, train_loader, val_loader, device, num_epo
             for m in metadata:
                 patient_id = m['patientId']
                 # remove 'PD_' prefix
-                patient_id = patient_id.replace('PD_', '')
                 base_id = patient_id.split('_')[0]  # Extract ID before _ON/_OFF
-                condition = 'ON' if patient_id.endswith('_on') else 'OFF'
+                condition = 'ON' if m['prepost'] == 'on' else 'OFF'
                 updrs_key = f"{condition} - UPDRS-{UPDRS} - walking"
                 updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
                 class_labels.append(updrs_score)
@@ -1336,9 +1859,15 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
+    if UPDRS == "II":
+        updrs_min, updrs_max = 0, 13
+    elif UPDRS == "III":
+        updrs_min, updrs_max = 2, 61
+    else:
+        raise ValueError(f"Unsupported UPDRS type: {UPDRS}. Supported types are 'II' and 'III'.")
+
     PD_metadata_file = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
     pd_metadata = pd.read_excel(PD_metadata_file)
-
     with torch.no_grad():
         for batch in val_loader:
             data, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
@@ -1347,29 +1876,20 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
             # get class labels from PD_metadata column of 'ON - UPDRS-II - walking' or 'OFF - UPDRS-II - walking' based on patient ID ending
             class_labels = []
             for m in metadata:
-                patient_id = m['patientId']
-                # remove 'PD_' prefix
-                patient_id = patient_id.replace('PD_', '')
-                base_id = patient_id.split('_')[0]  # Extract ID before _ON/_OFF
-                condition = 'ON' if patient_id.endswith('_on') else 'OFF'
+                patient_id = m['patientId'].replace('PD_', '')
+                base_id = patient_id.split('_')[0]
+                condition = 'ON' if m['prepost'] == 'on' else 'OFF'
                 updrs_key = f"{condition} - UPDRS-{UPDRS}"
-                updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
-                if updrs_score == '-':
-                    return None, None
 
-    def get_updrs_scores(metadata):
-        scores = []
-        for m in metadata:
-            patient_id = m['patientId'].replace('PD_', '')
-            base_id = patient_id.split('_')[0]
-            condition = 'ON' if patient_id.endswith('_on') else 'OFF'
-            updrs_key = f"{condition} - UPDRS-{UPDRS}"
-            score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
-            if score == '-' or pd.isna(score):
-                scores.append(None)
-            else:
-                scores.append(float(score))
-        return scores
+                try:
+                    updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
+                    if updrs_score == '-' or pd.isna(updrs_score):
+                        class_labels.append(None)  # mark invalid
+                    else:
+                        class_labels.append(int(updrs_score))  # safe cast
+                except (IndexError, ValueError):
+                    class_labels.append(None)
+
 
     if os.path.exists(save_path) and os.path.exists(save_path.replace('.pth', '_regressor.pth')):
         vae.load_state_dict(torch.load(save_path, weights_only=True))
@@ -1386,10 +1906,21 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
             for param in layer.parameters():
                 param.requires_grad = True
 
-        optimizer = torch.optim.Adam(
-            list(regressor.parameters()) + [p for p in vae.parameters() if p.requires_grad],
-            lr=1e-3, weight_decay=1e-6
-        )
+        # optimizer = torch.optim.Adam(
+        #     list(regressor.parameters()) + [p for p in vae.parameters() if p.requires_grad],
+        #     lr=3e-5, weight_decay=1e-6
+        # )
+        regressor_params = list(regressor.parameters())
+        decoder_finetune_params = [p for i, layer in enumerate(vae.decoder.layers[:4]) for p in layer.parameters() if
+                                   p.requires_grad]
+        encoder_params = [p for name, p in vae.encoder.named_parameters() if
+                          ("fc_mu" in name or "fc_log_var" in name) and p.requires_grad]
+
+        optimizer = torch.optim.Adam([
+            {'params': regressor_params, 'lr': 1e-3},  # higher LR for new head
+            {'params': decoder_finetune_params, 'lr': 1e-5},  # lower LR for decoder
+            {'params': encoder_params, 'lr': 1e-5},  # lower LR for encoder μ/logvar
+        ], weight_decay=1e-6)
 
         best_val_loss = np.inf
         train_losses = []
@@ -1402,13 +1933,30 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
             for batch in train_loader:
                 data, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
                 actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
-                updrs_scores = get_updrs_scores(metadata)
+
+                updrs_scores = []
+
+                for m in metadata:
+                    patient_id = m['patientId'].replace('PD_', '')
+                    base_id = patient_id.split('_')[0]
+                    condition = 'ON' if m['prepost'] == 'on' else 'OFF'
+                    updrs_key = f"{condition} - UPDRS-{UPDRS}"
+
+                    try:
+                        updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
+                        if updrs_score == '-' or pd.isna(updrs_score):
+                            updrs_scores.append(None)  # mark invalid
+                        else:
+                            updrs_scores.append(int(updrs_score))  # safe cast
+                    except (IndexError, ValueError):
+                        updrs_scores.append(None)  # missing patient or invalid format
                 valid_mask = [s is not None for s in updrs_scores]
 
                 if not any(valid_mask):
                     continue
 
                 updrs_tensor = torch.tensor([s if s is not None else 0.0 for s in updrs_scores], dtype=torch.float32).to(device)
+                updrs_tensor = (updrs_tensor - updrs_min) / (updrs_max - updrs_min)  # Normalize UPDRS scores
 
                 optimizer.zero_grad()
                 x_recon, z, mu, log_var, pred_gait_speed = vae(data)
@@ -1441,7 +1989,22 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
     with torch.no_grad():
         for batch in val_loader:
             data, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
-            updrs_scores = get_updrs_scores(metadata)
+            actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
+            updrs_scores = []
+            for m in metadata:
+                patient_id = m['patientId'].replace('PD_', '')
+                base_id = patient_id.split('_')[0]
+                condition = 'ON' if m['prepost'] == 'on' else 'OFF'
+                updrs_key = f"{condition} - UPDRS-{UPDRS}"
+
+                try:
+                    updrs_score = pd_metadata.loc[pd_metadata['ID'] == base_id, updrs_key].values[0]
+                    if updrs_score == '-' or pd.isna(updrs_score):
+                        updrs_scores.append(None)  # mark invalid
+                    else:
+                        updrs_scores.append(int(updrs_score))  # safe cast
+                except (IndexError, ValueError):
+                    updrs_scores.append(None)
             valid_mask = [s is not None for s in updrs_scores]
 
             if not any(valid_mask):
@@ -1451,6 +2014,8 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
 
             _, _, mu, _, _ = vae(data, use_reparam=False)
             pred_updrs = regressor(mu).squeeze()
+            # unnormalize UPDRS predictions
+            pred_updrs = pred_updrs * (updrs_max - updrs_min) + updrs_min
 
             val_preds.extend(pred_updrs[valid_mask].cpu().numpy())
             val_labels.extend(updrs_tensor[valid_mask].cpu().numpy())

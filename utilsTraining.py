@@ -205,7 +205,10 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
                 val_class_loss += class_loss.item()
 
                 vae_loss, (recon_l, kl_l, gs_l) = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
-                total_loss = vae_loss + class_loss
+                if use_class_loss:
+                    total_loss = vae_loss + class_loss
+                else:
+                    total_loss = vae_loss
                 recon_loss_total += recon_l.item()
                 kl_loss_total += kl_l.item()
                 gs_loss_total += gs_l.item()

@@ -540,6 +540,7 @@ def makeLOSO_Loaders(dataset_paths, joint_names, LOSO_id, batch_size=64):
     val_ids = []
     for dataset_path in dataset_paths:
         patient_data = load_dataset(dataset_path, joint_names, split_on_off_states=True)
+
         for pid in patient_data.keys():
             if pid != LOSO_id:
                 train_ids.append(pid)
