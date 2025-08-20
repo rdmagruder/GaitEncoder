@@ -22,7 +22,7 @@ test_healthy_count = 13
 test_counts = {
     'Young Adults': 12, 'Geriatric': 1,
     'Parkinson\'s': 26,
-    'Neuromuscular (FSHD)': 26, 'Neuromuscular (DM)': 55
+    'Stroke': 1, 'Neuromuscular (DM)': 55
 }
 
 # Consistent colors
@@ -88,4 +88,124 @@ plot_donut(ax_test, test_counts, test_radius, f"Testing")
 
 plt.tight_layout()
 plt.savefig("participant_distribution_donuts.svg", format='svg', bbox_inches='tight')
+plt.show()
+
+
+import pandas as pd
+import seaborn as sns
+import numpy as np
+plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
+
+# Main model MAE data
+df_main = pd.DataFrame({
+    'Model': ['VAE 4', 'VAE 8', 'VAE 12', 'VAE 16', 'VAE 20', 'VAE 25', 'VAE 40', '', 'Transformer\nVAE 16'],
+    'All Disorders (MAE)': [5.293, 4.404, 3.724, 3.473, 3.424, 3.697, 3.381, 0, 3.714],
+})
+
+# All vs Unimpaired data
+df_side = pd.DataFrame({
+    'Population': ['All Disorders', 'Unimpaired'],
+    'MAE': [3.473, 2.967],
+})
+
+# Color palette
+feature_palette = {
+    'Unimpaired (MAE)': '#a1c9f4',
+    'All Disorders': '#ffb482',
+}
+
+# Create figure and subplots
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.2, 3.5), sharey=True, gridspec_kw={'width_ratios': [3.5, 1]})
+
+# --- Left subplot: all model errors ---
+bars = ax1.bar(df_main['Model'], df_main['All Disorders (MAE)'], color=feature_palette['Unimpaired (MAE)'])
+
+for i, label in enumerate(df_main['Model']):
+    if label != '':
+        height = df_main['All Disorders (MAE)'][i]
+        ax1.annotate(f"{height:.2f}", (i, height + 0.05), ha='center', va='bottom', fontsize=8)
+
+# Horizontal reference line
+unimpaired_mae = 2.967
+
+# Labels and formatting for left
+ax1.set_ylabel("Mean Absolute Error", fontsize=10)
+ax1.set_title("Reconstruction Error by Model", fontsize=10)
+ax1.set_xticks(range(len(df_main['Model'])))
+ax1.set_xticklabels(df_main['Model'], rotation=0)
+ax1.tick_params(axis='x', which='both', bottom=False)
+sns.despine(ax=ax1, trim=True)
+
+# --- Right subplot: comparison between All vs Unimpaired ---
+colors = [feature_palette['Unimpaired (MAE)'], feature_palette['All Disorders']]
+bars2 = ax2.bar(df_side['Population'], df_side['MAE'], color=colors)
+
+for i, val in enumerate(df_side['MAE']):
+    ax2.annotate(f"{val:.2f}", (i, val + 0.05), ha='center', va='bottom', fontsize=8)
+
+# Format right subplot
+ax2.set_title("VAE 16 Error by Group", fontsize=10)
+ax2.tick_params(axis='x', which='both', bottom=False)
+sns.despine(ax=ax2, trim=True)
+ax2.set_xlabel('')
+
+
+# Set y-limits
+y_min = 2.5
+y_max = max(df_main['All Disorders (MAE)']) + 0.8
+ax1.set_ylim(y_min, y_max)
+ax2.set_ylim(y_min, y_max)
+
+# Trim left spine to only show y in [2, y_max]
+ax1.spines['left'].set_bounds(y_min, y_max)
+ax2.spines['left'].set_bounds(y_min, y_max)
+
+# Move x-axis spine to y=2 (optional since matplotlib handles it visually)
+ax1.spines['bottom'].set_position(('data', y_min))
+ax2.spines['bottom'].set_position(('data', y_min))
+
+# Optional: only show ticks above y=2
+ax1.set_yticks(np.arange(y_min, y_max, 0.5))
+ax2.set_yticks(np.arange(y_min, y_max, 0.5))
+
+plt.tight_layout()
+plt.savefig("VAE_Reconstruction_Error_Comparison.svg", format="svg", bbox_inches="tight", dpi=300)
+plt.show()
+
+sns.reset_defaults()
+plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
+
+# Create a DataFrame for the bar graph
+data = {
+    'Features': ['DMU', 'DMU', 'mu', 'mu'],
+    'UPDRS': ['UPDRS-II', 'UPDRS-III', 'UPDRS-II', 'UPDRS-III'],
+    'Balanced Accuracy': [0.37, 0.43, 0.63, 0.65]
+}
+df = pd.DataFrame(data)
+
+# Create a bar plot
+plt.figure(figsize=(4, 3.5))
+ax = sns.barplot(data=df, x='UPDRS', y='Balanced Accuracy', hue='Features', palette=['#1f77b4', '#ff7f0e'])
+
+# Annotate the bars
+for container in ax.containers:
+    for bar in container:
+        height = bar.get_height()
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            height + 0.015,
+            f"{height:.2f}",
+            ha='center',
+            va='bottom'
+        )
+
+plt.ylabel('UPDRS Correlation Coefficient')
+plt.xlabel('')
+plt.title('')
+plt.ylim(0, 0.8)
+plt.legend(title='Features', loc='upper left')
+plt.tight_layout()
+sns.despine(trim=True, top=True, right=True, bottom=True)
+
+plt.savefig("DMU_mu_UPDRS_bar_graph.svg", format="svg", bbox_inches="tight")
 plt.show()

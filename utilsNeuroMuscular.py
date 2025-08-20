@@ -18,7 +18,6 @@ from utilsUniversalDatasets import makeSubsetLoaders
 import os
 import random
 
-
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
     vae.eval()
     healthy_values = defaultdict(list)
@@ -294,7 +293,7 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
     # Convert dictionaries to DataFrame
     data = []
     for patient_id, values in healthy_dict.items():
-        data.append(["Healthy", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
+        data.append(["Control", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
     for patient_id, values in DM_dict.items():
         data.append(["DM", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
 
@@ -305,7 +304,7 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
     summary["SE"] = summary["std"] / np.sqrt(summary["count"])
 
     # Ensure correct ordering of conditions
-    condition_order = ["Healthy", "DM"]
+    condition_order = ["Control", "DM"]
     summary = summary.set_index("Condition").loc[condition_order].reset_index()
 
     # Create figure
@@ -340,7 +339,7 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
     ax.tick_params(axis='x', which='major', labelsize=24)
 
     # Perform one-sided t-tests: Healthy vs FSHD and Healthy vs DM
-    healthy_values = df_melted[df_melted["Condition"] == "Healthy"][metric]
+    healthy_values = df_melted[df_melted["Condition"] == "Control"][metric]
     DM_values = df_melted[df_melted["Condition"] == "DM"][metric]
 
     if metric == "Gait Speed":
@@ -364,6 +363,42 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
         ax.plot([0, 1], [y_max *1.05, y_max *1.05], color='black', lw=3)
 
     plt.show()
+
+
+
+    # Binary labels: 0 for Control, 1 for DM
+    df_melted["Label"] = df_melted["Condition"].map({"Control": 0, "DM": 1})
+    X = df_melted["Deviation from Mean Unimpaired"].values
+    y = df_melted["Label"].values
+
+    # 1. Midpoint threshold between means
+    mean_control = X[y == 0].mean()
+    mean_dm = X[y == 1].mean()
+    # threshold_mid = (mean_control + mean_dm) / 2
+    threshold_mid = 1.57  # Set to 1.57 as per your request
+
+    # Predict labels using threshold
+    y_pred_mid = (X > threshold_mid).astype(int)
+    balanced_acc_mid = balanced_accuracy_score(y, y_pred_mid)
+    print(f"\n--- Midpoint Threshold Classification ---")
+    print(f"Threshold: {threshold_mid:.4f}")
+    print(f"Balanced Accuracy: {balanced_acc_mid:.4f}")
+
+    # 2. Find optimal threshold that maximizes balanced accuracy
+    thresholds = np.linspace(X.min(), X.max(), 1000)
+    best_acc = 0
+    best_thresh = None
+    for t in thresholds:
+        y_pred = (X > t).astype(int)
+        acc = balanced_accuracy_score(y, y_pred)
+        if acc > best_acc:
+            best_acc = acc
+            best_thresh = t
+
+    print(f"\n--- Optimal Threshold Classification ---")
+    print(f"Best Threshold: {best_thresh:.4f}")
+    print(f"Best Balanced Accuracy: {best_acc:.4f}")
+
     return fig
 
 def plot_TFT_vs_distances(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv,
@@ -473,6 +508,13 @@ def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_
     Returns:
         tuple: (accuracy, weighted_f1_score)
     """
+
+    seed = 42
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
     X, y = [], []
 
     for label_str, subj_dict in subject_dicts:
@@ -662,7 +704,7 @@ def get_NM_mu_strides(vae, NM_loader, healthy_loader, device, add_meta=None):
     DM_values = defaultdict(list)
 
     if add_meta is not None:
-        parker_features_df = pd.read_csv(r'C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv')
+        parker_features_df = pd.read_csv(r'C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_DM\video_features.csv')
         parker_features_df['ID'] = parker_features_df['ID'].astype(str)
 
     def process_batch(loader):
@@ -768,3 +810,107 @@ def get_NM_svd_strides(components, NM_loader, healthy_loader, all_joints, desire
     process_batch(healthy_loader, {'healthy': healthy_values, 'FSHD': FSHD_values, 'DM': DM_values})
 
     return healthy_values, FSHD_values, DM_values
+
+
+def plot_DM_vs_metric_and_accuracies(healthy_dict, DM_dict, path_to_metadata_csv,
+                                     acc_10mwt, acc_mu, acc_muFT, acc_parker,
+                                     metric="Deviation from Mean Unimpaired",
+                                     save_path="Figure_DM_Comparison_TNSRE.svg"):
+    """
+    Creates a side-by-side figure showing:
+    - Left: Deviation from mean unimpaired for Control vs DM with significance.
+    - Right: Barplot of classification balanced accuracies for different features.
+
+    Saves the figure as an SVG.
+    """
+    # ========== Prepare metadata ==========
+    metadata = pd.read_csv(path_to_metadata_csv)
+    metadata = metadata.drop_duplicates(subset="ID", keep="first").set_index("ID")
+
+    # ========== Construct data ==========
+    data = []
+    for patient_id, values in healthy_dict.items():
+        data.append(["Control", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
+    for patient_id, values in DM_dict.items():
+        data.append(["DM", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
+    df_melted = pd.DataFrame(data, columns=["Condition", "Deviation from Mean Unimpaired", "Gait Speed", "TFT TUG"])
+    condition_order = ["Control", "DM"]
+
+    # ========== Create Figure ==========
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.16, 3.5), dpi=300)
+
+    # ========== Plot 1: DM vs Metric ==========
+    summary = df_melted.groupby("Condition")[metric].agg(["mean", "std", "count"]).reset_index()
+    summary["SE"] = summary["std"] / np.sqrt(summary["count"])
+    summary = summary.set_index("Condition").loc[condition_order].reset_index()
+
+    for _, row in summary.iterrows():
+        x = condition_order.index(row["Condition"])
+        ax1.plot([x, x], [row["mean"] - row["std"], row["mean"] + row["std"]], color='black', linewidth=2)
+        ax1.plot([x - 0.1, x + 0.1], [row["mean"], row["mean"]], color='black', linewidth=2)
+
+    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=0.6,
+                  hue="Condition", palette=["#2892D7", "#2892D7"], ax=ax1, dodge=False, order=condition_order)
+
+    ax1.set_ylabel(metric, fontsize=8)
+    ax1.set_xlabel("")
+    ax1.set_xticks([0, 1])
+    ax1.set_xlim(-0.3, 1.3)
+    ax1.set_xticklabels(condition_order, fontsize=8)
+    ax1.tick_params(axis='y', labelsize=8)
+    ax1.spines['top'].set_visible(False)
+    ax1.spines['right'].set_visible(False)
+
+    # Significance bar
+    healthy_values = df_melted[df_melted["Condition"] == "Control"][metric]
+    DM_values = df_melted[df_melted["Condition"] == "DM"][metric]
+    alternative = 'less' if metric != "Gait Speed" else 'greater'
+
+    t_stat, p_val = stats.ttest_ind(healthy_values, DM_values, alternative=alternative)
+    y_max = df_melted[metric].max()
+    if p_val < 0.05:
+        ax1.plot([0, 1], [y_max * 1.05, y_max * 1.05], color='black', lw=2)
+        ax1.text(0.5, y_max * 1.07, "*", ha='center', va='bottom', fontweight='bold', fontsize=14)
+
+    # ========== Plot 2: Barplot of Balanced Accuracies ==========
+    df_acc = pd.DataFrame({
+        'Feature': ['10mwt', 'mu', 'mu_FT', 'SPACER', 'parker'],
+        'Balanced Accuracy': [acc_10mwt, acc_mu, acc_muFT, 0, acc_parker]
+    })
+    feature_palette = {
+        '10mwt': '#B4656F',
+        'mu': '#43D1AD',
+        'mu_FT': '#034C3C',
+        'parker': '#2E0014',
+        'SPACER': 'white'
+    }
+    sns.barplot(data=df_acc, x='Feature', y='Balanced Accuracy', palette=feature_palette, ax=ax2)
+    for patch, label in zip(ax2.patches, df_acc['Feature']):
+        if label == 'SPACER':
+            patch.set_linewidth(0)
+        else:
+            height = patch.get_height()
+            ax2.annotate(f"{height:.2f}", (patch.get_x() + patch.get_width() / 2, height + 0.015),
+                         ha='center', va='bottom', fontsize=7)
+
+    ax2.set_xticks([0, 1, 2, 4])
+    ax2.set_xticklabels(['', '', '', ''])
+    ax2.text(1, -0.05, 'Walking Features', ha='center', va='top', fontsize=8)
+    ax2.text(4, -0.05, 'Multi-Activity\nFeatures', ha='center', va='top', fontsize=8)
+
+    ax2.set_ylim(0, 1)
+    ax2.set_ylabel('Balanced Accuracy', fontsize=8)
+    ax2.set_xlabel('')
+    sns.despine(ax=ax2, trim=True)
+
+    handles = [
+        plt.Rectangle((0, 0), 1, 1, color=feature_palette[feat]) for feat in ['10mwt', 'mu', 'mu_FT', 'parker']
+    ]
+    labels = ['10m Walk', 'VAE', 'VAE (FT)', 'Multi-Activity']
+    ax2.legend(handles, labels, title='Feature', loc='center left',
+               bbox_to_anchor=(1.02, 0.5), borderaxespad=0, fontsize=8)
+
+    # ========== Save ==========
+    plt.tight_layout()
+    fig.savefig(save_path, format='svg', bbox_inches='tight', dpi=300)
+    plt.show()

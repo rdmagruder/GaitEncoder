@@ -372,7 +372,7 @@ def compute_stats(surgical_rmse, z_rmse_surgery, z_rmse_foundational, dataset_ta
     plt.grid(axis='y', linestyle='--', alpha=0.6)
     plt.show()
 
-def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, dataset_tag="Training"):
+def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, dataset_tag="Training", savepath = None):
     import numpy as np
     import pandas as pd
     import matplotlib.pyplot as plt
@@ -416,7 +416,7 @@ def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, da
         ax1.plot([x - width / 2, x + width / 2], [y, y], color='black', linewidth=3)
 
     sns.stripplot(x="Method", y=distance_metric, data=df_melted, jitter=0.1, alpha=0.6, hue="Method",
-                  palette=["#ffd151", "#390040"], dodge=False, ax=ax1)
+                  palette=["green", "blue"], dodge=False, ax=ax1)
 
     ax1.set_title("Hip Replacement Outcome Prediction", fontsize=24)
     ax1.set_ylabel(f"Kinematic {distance_metric} (deg)", fontsize=24)
@@ -438,6 +438,9 @@ def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, da
     ax1.tick_params(axis='x', labelsize=24)
 
     plt.tight_layout()
+    if savepath:
+        # save as an svg file
+        plt.savefig(savepath, format='svg', bbox_inches='tight', dpi=300)
     plt.show()
 
     return df_melted, significant
@@ -545,3 +548,66 @@ def evaluate_model_SVD(zTransistor, gait_components, pre_avg_data, post_avg_data
 
     return rmse_dict, mae_dict
 
+def plot_ztransistor_hip_prediction(zTransistor, vae, pre_avg_data_train, post_avg_data_train,
+                                     pre_avg_data_val, post_avg_data_val, joint_names, device, side='r'):
+    joint_name = f"hip_flexion_{side}"
+    joint_idx = joint_names.index(joint_name)
+
+    def collect_kinematics(pre_avg_data, post_avg_data):
+        true_pre_list = []
+        predicted_post_list = []
+
+        vae.eval()
+        zTransistor.eval()
+
+        for pid in pre_avg_data:
+            if pid not in post_avg_data:
+                continue
+
+            pre = pre_avg_data[pid].to(device)  # shape: (time, joints)
+            with torch.no_grad():
+                _, _, mu_pre, _, _ = vae(pre.unsqueeze(0), use_reparam=False)
+                mu_post_pred = zTransistor(mu_pre)
+                x_post_pred = vae.decoder(mu_post_pred)
+                x_post_pred = x_post_pred.view(pre.shape) * vae.normalize_std + vae.normalize_mean
+
+            pre_np = pre.cpu().numpy()[:, joint_idx]
+            post_pred_np = x_post_pred.cpu().numpy()[:, joint_idx]
+
+            if not np.all(pre_np == 0) and not np.all(post_pred_np == 0):
+                true_pre_list.append(pre_np)
+                predicted_post_list.append(post_pred_np)
+
+        return np.array(true_pre_list), np.array(predicted_post_list)
+
+    # Gather kinematics
+    train_pre, train_post_pred = collect_kinematics(pre_avg_data_train, post_avg_data_train)
+    val_pre, val_post_pred = collect_kinematics(pre_avg_data_val, post_avg_data_val)
+
+    # Plot
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4), dpi=150, sharey=True)
+    for ax, (pre_data, post_data), title in zip(
+        axes,
+        [(train_pre, train_post_pred), (val_pre, val_post_pred)],
+        ['Training', 'Validation']
+    ):
+        x = np.arange(24)
+        for data, color, label in zip([pre_data, post_data], ['gray', 'steelblue'], ['Pre (True)', 'Post (Predicted)']):
+            if len(data) == 0:
+                continue
+            mean = np.mean(data, axis=0)
+            std = np.std(data, axis=0)
+            ax.plot(x, mean, color=color, label=label)
+            ax.fill_between(x, mean - std, mean + std, color=color, alpha=0.3)
+
+        ax.set_title(f'{title} Set')
+        ax.set_xlabel('Gait Cycle (%)')
+        ax.set_xticks([0, 6, 12, 18, 23])
+        ax.set_xticklabels(['0%', '25%', '50%', '75%', '100%'])
+        ax.set_ylabel('Hip Flexion (deg)')
+        ax.grid(True, linestyle='--', alpha=0.5)
+        ax.legend()
+
+    fig.suptitle(f"zTransistor: True Pre vs Predicted Post for {joint_name}", fontsize=12)
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.show()

@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 from scipy.signal import butter, filtfilt
+import secrets
 
 def numpy_to_storage(labels, data, storage_file, datatype=None):
     assert data.shape[1] == len(labels), "# labels doesn't match columns"
@@ -65,62 +66,64 @@ def lowpass_filter(data, cutoff_cycles=2, num_samples=24, order=4):
     return filtfilt(b, a, data, axis=0)
 
 # Define a function to get a random stride of the dataloader, save it to a mot file and print the metadata as well as the reconstruction
-def save_random_stride(model, dataloader, joints, savepath, savepath_recon, device, from_all_batches=False, filter=False):
-    # Get a random batch from the dataloader
+def save_random_stride(model, dataloader, joints, savepath, savepath_recon, device,
+                       from_all_batches=False, filter=False):
+    # ----- choose a random example using secrets -----
     if from_all_batches:
-        batch_data = []
-        batch_metadata = []
+        batch_data, batch_metadata = [], []
         for batch in dataloader:
             batch_data.append(batch["features"])
             batch_metadata.extend(batch["metadata"])
         batch_data = torch.cat(batch_data, dim=0)
-    else:
-        batch = next(iter(dataloader))
-        batch_data = batch["features"]
-        batch_metadata = batch["metadata"]
 
-    # Get a random stride from the batch
-    stride_idx = np.random.randint(0, batch_data.shape[0])
-    stride_data = batch_data[stride_idx]
-    stride_metadata = batch_metadata[stride_idx]
+        stride_idx = secrets.randbelow(batch_data.shape[0])  # cryptographically strong
+        stride_data = batch_data[stride_idx]
+        stride_metadata = batch_metadata[stride_idx]
+    else:
+        ds = dataloader.dataset
+        ds_idx = secrets.randbelow(len(ds))
+        item = ds[ds_idx]  # expects {"features": (S,T,D), "metadata": ...}
+
+        feats = item["features"]                 # (num_strides, T, D)
+        s_idx = secrets.randbelow(feats.shape[0])
+        stride_data = feats[s_idx]
+
+        meta = item["metadata"]
+        try:
+            stride_metadata = meta.iloc[s_idx]   # per-stride metadata (DataFrame)
+        except Exception:
+            stride_metadata = meta               # per-subject metadata
 
     print(f"Stride Data Shape: {stride_data.shape}")
+
+    # ----- forward pass -----
     model.eval()
     with torch.no_grad():
         reconstructed_data, _, mu, _, _ = model(stride_data.unsqueeze(0).to(device))
-        reconstructed_data = reconstructed_data.view(-1, 24, 32)
-        reconstructed_data = reconstructed_data.cpu().numpy().squeeze()
+        reconstructed_data = reconstructed_data.view(-1, 24, 32).cpu().numpy().squeeze()
         stride_data = stride_data.cpu().numpy().squeeze()
 
-    # Keep the number of joints columns
+    # ----- keep requested joints -----
     stride_data = stride_data[:, :len(joints)]
     reconstructed_data = reconstructed_data[:, :len(joints)]
 
-    # Get the sampleing frequency
+    # ----- sampling freq -----
     stride_time = stride_data[:, 0]
-    time_diff = np.diff(stride_time)
-    sample_time = np.mean(time_diff)
-    fs = 1 / sample_time
+    fs = 1.0 / np.mean(np.diff(stride_time))
     print(f"Sampling Frequency: {fs} Hz")
 
-    # Apply low-pass filter
+    # ----- optional filtering -----
     if filter:
         reconstructed_data = lowpass_filter(stride_data, cutoff_cycles=2, num_samples=24)
 
-    # override the recon time to actual
-    stride_time = stride_data[:, 0]
     reconstructed_data[:, 0] = stride_time
+    joints = [j.replace('_ips', '_r').replace('_contra', '_l') for j in joints]
 
-    # Rename joints when ending in _ips to _r and _contra to _l
-    joints = [joint.replace('_ips', '_r').replace('_contra', '_l') for joint in joints]
-
-    # Save the stride data to a mot file
     numpy_to_storage(joints, stride_data, savepath, datatype='IK')
     numpy_to_storage(joints, reconstructed_data, savepath_recon, datatype='IK')
 
-    # Print the metadata
     print(f"Stride Metadata: {stride_metadata}")
-    return mu
+    return mu  # torch tensor on device
 
 
 

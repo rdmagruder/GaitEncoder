@@ -121,7 +121,7 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
 
     return train_losses, val_losses, loss_dict
 
-def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1, use_class_loss=False, class_mapping=None):
+def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1, use_class_loss=False, class_mapping=None, early_stop=False):
     for param in vae.parameters():
         param.requires_grad = False
 
@@ -135,7 +135,6 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
 
     trainable_params = list(classifier.parameters()) + [p for p in vae.parameters() if p.requires_grad]
     optimizer = torch.optim.Adam(trainable_params, lr=1e-3, weight_decay=1e-6)
-
 
     best_val_loss = np.inf
     epoch_saved = 0
@@ -158,15 +157,21 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
             ], dtype=torch.long).to(device)
 
             # Skip samples not in mapping
+            valid_mask = class_labels != -1
+
             if (class_labels == -1).any():
-                continue
+                print("Warning: There are samples with class labels not in mapping.")
 
             optimizer.zero_grad()
             x_recon, z, mu, log_var, pred_gait_speed = vae(data)
             class_logits = classifier(mu)
 
             # Classification loss
-            class_loss = F.cross_entropy(class_logits, class_labels) * delta
+            if valid_mask.any():
+                class_logits = classifier(mu[valid_mask])  # restrict to valid subset
+                class_loss = F.cross_entropy(class_logits, class_labels[valid_mask]) * delta
+            else:
+                class_loss = torch.tensor(0.0, device=device)
 
             # VAE losses
             vae_loss, _ = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
@@ -197,7 +202,7 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
                 ], dtype=torch.long).to(device)
 
                 if (class_labels == -1).any():
-                    continue
+                    print("Warning: There are samples with class labels not in mapping.")
 
                 x_recon, z, mu, log_var, pred_gait_speed = vae(data, use_reparam=False)
                 class_logits = classifier(mu)
@@ -239,11 +244,16 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
                 print(f"Best model saved at epoch {epoch_saved}")
 
         # if it has been >30 epochs since the last best model was saved, break
-        if epoch - epoch_saved > 30:
+        if epoch - epoch_saved > 30 and early_stop:
             print("No improvement in validation loss for 30 epochs. Stopping training.")
             break
         gc.collect()
         torch.cuda.empty_cache()
+
+    if not early_stop:
+        # save the final model, even if it is not the best
+        torch.save(vae.state_dict(), save_path)
+        print("Final model saved, validation loss not considered.")
 
     loss_dict = {
         'recon_loss': recon_losses,
@@ -959,3 +969,66 @@ def print_joint_reconstruction_mae_list(model, data_loader, val_loader, device, 
     print(f"Validation MAE for subset of joints: {val_values.mean():.3f} ± {val_values.std():.3f}")
 
     return mae_values.mean(), val_values.mean()
+
+
+import numpy as np
+import matplotlib.pyplot as plt
+from collections import defaultdict
+import torch
+
+def plot_hip_flexion_kinematics(model, data_loader, val_loader, device, joint_names, side='r'):
+    joint_name = f"hip_flexion_{side}"
+    joint_idx = joint_names.index(joint_name)
+
+    def collect_kinematics(loader):
+        kinematics = {'pre': [], 'post': []}
+        model.eval()
+
+        with torch.no_grad():
+            for batch in loader:
+                data = batch['features'].float().to(device)
+                x_recon, *_ = model(data, use_reparam=False)
+                x_recon = x_recon.cpu().numpy()
+                mask = batch['mask'].cpu().numpy()
+                metadata = batch['metadata']
+
+                for i, meta in enumerate(metadata):
+                    label = meta['prepost']
+                    if label not in ['pre', 'post']:
+                        continue
+
+                    if mask[i, joint_idx] == 1:
+                        # Append the full time series (24,) for this stride
+                        kinematics[label].append(x_recon[i, :, joint_idx])
+
+        kinematics['pre'] = np.array(kinematics['pre'])
+        kinematics['post'] = np.array(kinematics['post'])
+        return kinematics
+
+    train_kin = collect_kinematics(data_loader)
+    val_kin = collect_kinematics(val_loader)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4), dpi=150, sharey=True)
+    plt.subplots_adjust(wspace=0.3)
+
+    for ax, kin_dict, title in zip(axes, [train_kin, val_kin], ['Training', 'Validation']):
+        x = np.arange(24)
+        for label, color in zip(['pre', 'post'], ['gray', 'steelblue']):
+            if kin_dict[label].shape[0] == 0:
+                continue
+            mean = np.mean(kin_dict[label], axis=0)
+            std = np.std(kin_dict[label], axis=0)
+            ax.plot(x, mean, color=color, label=label.capitalize())
+            ax.fill_between(x, mean - std, mean + std, color=color, alpha=0.3)
+
+        ax.set_title(f'{title} Set')
+        ax.set_xlabel('Gait Cycle (%)')
+        ax.set_ylabel('Joint Angle (deg)')
+        ax.set_xticks([0, 6, 12, 18, 23])
+        ax.set_xticklabels(['0%', '25%', '50%', '75%', '100%'])
+        ax.legend()
+        ax.grid(True, linestyle='--', alpha=0.5)
+
+    fig.suptitle(f'{joint_name.replace("_", " ").capitalize()} Reconstruction (Mean ± STD)', fontsize=12)
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.show()
