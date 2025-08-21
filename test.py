@@ -125,6 +125,27 @@ DM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_DM"
 NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
 PD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD"
 
+healthy_and_DM_datasets = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_DM"
+]
+
+training_datasets_withDM = [
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_healthy",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_HOA",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Criekinge_stroke",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Meyns_CP",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\Niu_elderly",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\GaitRetraining_KOA",
+    r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_DM"
+]
+
 # Load datasets
 train_loader, val_loader = makeDataset(training_datasets, analysis_angles, batch_size=batch_size)
 train_loader_noWeighting, val_loader_noWeighting = makeDataset_noWeighting(training_datasets, analysis_angles, batch_size=batch_size)
@@ -1018,11 +1039,11 @@ acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_f
 acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
 acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
 acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
-                                                    dataset_paths=[NM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
+                                                    dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
                                                     classifier=classifier_DM, device=device, numJoints=numJoints,
                                                     num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_DM",
                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
-                                                    feature_key="mu", delta=1, time_steps=time_steps,
+                                                    feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
 
 # fig = uNM.plot_DM_vs_metric(healthy_distance_avg, DM_distance_avg, NM_file_path, metric="Deviation from Mean Unimpaired")

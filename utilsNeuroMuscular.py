@@ -14,7 +14,7 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.svm import SVC
 from scipy.stats import pearsonr
 import copy
-from utilsUniversalDatasets import makeSubsetLoaders
+from utilsUniversalDatasets import makeSubsetLoaders, load_dataset
 import os
 import random
 
@@ -46,23 +46,24 @@ def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
             elif metadata[i]['subjectTags'] == '[\'DM\']':
                 DM_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
 
-    for batch in healthy_loader:
-        features, metadata = batch['features'], batch['metadata']
-        features = features.to(device)
+    if healthy_loader is not None:
+        for batch in healthy_loader:
+            features, metadata = batch['features'], batch['metadata']
+            features = features.to(device)
 
-        with torch.no_grad():
-            _, _, mu, _, _ = vae(features, use_reparam=False)
+            with torch.no_grad():
+                _, _, mu, _, _ = vae(features, use_reparam=False)
 
-        for i in range(len(metadata)):
-            patient_id = metadata[i]['patientId']
-            gait_speed = metadata[i]['gait_speed']
+            for i in range(len(metadata)):
+                patient_id = metadata[i]['patientId']
+                gait_speed = metadata[i]['gait_speed']
 
-            if metadata[i]['subjectTags'] == '[\'healthy\']':
-                healthy_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
-            elif metadata[i]['subjectTags'] == '[\'FSHD\']':
-                FSHD_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
-            elif metadata[i]['subjectTags'] == '[\'DM\']':
-                DM_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
+                if metadata[i]['subjectTags'] == '[\'healthy\']':
+                    healthy_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
+                elif metadata[i]['subjectTags'] == '[\'FSHD\']':
+                    FSHD_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
+                elif metadata[i]['subjectTags'] == '[\'DM\']':
+                    DM_values[patient_id].append((mu[i].cpu().numpy(), gait_speed))
 
     def compute_avg(values_dict):
         """Compute mean of mu and gait speed for each patient."""
@@ -574,6 +575,14 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
     """
     Fine-tunes a VAE+classifier per fold and evaluates a new SVM in the updated latent space (mu).
     """
+
+    def get_all_patient_ids(dataset_paths, joint_names):
+        all_ids = set()
+        for dataset_path in dataset_paths:
+            patient_data = load_dataset(dataset_path, joint_names)  # {pid: {...}}
+            all_ids.update(patient_data.keys())
+        return list(all_ids)
+
     seed = 42
     random.seed(seed)
     np.random.seed(seed)
@@ -581,31 +590,43 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
     torch.cuda.manual_seed_all(seed)
 
     X_all, y_all, ids_all = [], [], []
-
     for label_str, subj_dict in subject_dicts:
         for pid, sample in subj_dict.items():
             X_all.append(sample[feature_key])
             y_all.append(label_map[label_str])
             ids_all.append(pid)
-
     X_all, y_all, ids_all = np.array(X_all), np.array(y_all), np.array(ids_all)
 
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    # Get ALL patient IDs available in the training corpora (analysis + extras)
+    all_available_ids = set(get_all_patient_ids(dataset_paths, joint_names))
 
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     all_y_true, all_y_pred = [], []
 
     for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_all, y_all)):
         print(f"\n=== Fold {fold_idx + 1} ===")
 
-        train_ids = ids_all[train_idx].tolist()
+        # Validation set is the fold's analysis IDs
         val_ids = ids_all[val_idx].tolist()
 
-        # Fine-tune VAE
+        # Training set is EVERYONE except the fold's val IDs
+        val_id_set = set(val_ids)
+        train_ids = sorted([pid for pid in all_available_ids if pid not in val_id_set])
+
+        # Sanity checks (optional)
+        if not train_ids:
+            raise ValueError("No training IDs after exclusion of val_ids.")
+        missing_val = [pid for pid in val_ids if pid not in all_available_ids]
+        if missing_val:
+            print(f"Warning: {len(missing_val)} val_ids not found in dataset_paths (e.g., {missing_val[:3]})")
+
+        # Fine-tune VAE on this fold
         vae_copy = copy.deepcopy(vae)
         classifier_copy = copy.deepcopy(classifier)
 
-        train_loader, val_loader = makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size)
-
+        train_loader, val_loader = makeSubsetLoaders(
+            dataset_paths, joint_names, train_ids, val_ids, batch_size
+        )
 
         save_path = f"{save_base_path}_fold{fold_idx + 1}.pth"
 
@@ -630,71 +651,72 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
             )
 
         # Extract mu from fine-tuned model
-        healthy_mu_FT, FSHD_mu_FT, DM_mu_FT = get_NM_mu_values(
-            vae_copy, val_loader, val_loader_OpenCap, device, add_meta=None
+        healthy_mu_FT_tr, FSHD_mu_FT_tr, DM_mu_FT_tr = get_NM_mu_values(
+            vae_copy, train_loader, None, device, add_meta=None
+        )
+        healthy_mu_FT_val, FSHD_mu_FT_val, DM_mu_FT_val = get_NM_mu_values(
+            vae_copy, val_loader, None, device, add_meta=None
         )
 
-        # Create updated subject_dicts for this fold
+        # Build subject dicts for TRAIN and VAL, matching your class set
         if 'Healthy' in class_names:
-            subject_dicts_FT = [
-                ('Healthy', healthy_mu_FT),
-                ('FSHD', FSHD_mu_FT),
-                ('DM', DM_mu_FT)
+            subject_dicts_FT_train = [
+                ('Healthy', healthy_mu_FT_tr),
+                ('DM', DM_mu_FT_tr),
+            ]
+            subject_dicts_FT_val = [
+                ('Healthy', healthy_mu_FT_val),
+                ('DM', DM_mu_FT_val),
             ]
         else:
-            subject_dicts_FT = [
-                ('FSHD', FSHD_mu_FT),
-                ('DM', DM_mu_FT)
+            subject_dicts_FT_train = [
+                ('FSHD', FSHD_mu_FT_tr),
+                ('DM', DM_mu_FT_tr),
+            ]
+            subject_dicts_FT_val = [
+                ('FSHD', FSHD_mu_FT_val),
+                ('DM', DM_mu_FT_val),
             ]
 
-        # Build new dataset for SVM from current validation patients only
-        X, y = [], []
-
-        for label_str, subj_dict in subject_dicts_FT:
+        # Build TRAIN arrays from training μ
+        X_train, y_train = [], []
+        for label_str, subj_dict in subject_dicts_FT_train:
             for sample in subj_dict.values():
-                X.append(sample[feature_key])
-                y.append(label_map[label_str])
+                X_train.append(sample[feature_key])
+                y_train.append(label_map[label_str])
+        X_train = np.array(X_train)
+        y_train = np.array(y_train)
 
-        X = np.array(X)
-        y = np.array(y)
+        # Build VAL arrays from validation μ
+        X_val, y_val = [], []
+        for label_str, subj_dict in subject_dicts_FT_val:
+            for sample in subj_dict.values():
+                X_val.append(sample[feature_key])
+                y_val.append(label_map[label_str])
+        X_val = np.array(X_val)
+        y_val = np.array(y_val)
 
-        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-        all_y_true, all_y_pred = [], []
-
-        for train_index, test_index in skf.split(X, y):
-            X_train, X_test = X[train_index], X[test_index]
-            y_train, y_test = y[train_index], y[test_index]
-
+        # (Optional) bail out if a class is missing in training for this fold
+        if len(np.unique(y_train)) < len(class_names):
+            print(f"Warning: missing class in training for fold {fold_idx + 1}; skipping SVM.")
+        else:
+            # Fit on TRAIN only, predict VAL once
             clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
             clf.fit(X_train, y_train)
-            y_pred = clf.predict(X_test)
+            y_pred = clf.predict(X_val)
 
-            all_y_true.extend(y_test)
-            all_y_pred.extend(y_pred)
+            # accumulate across outer folds (define these OUTSIDE the fold loop)
+            all_y_true.extend(y_val.tolist())
+            all_y_pred.extend(y_pred.tolist())
 
-
-    # SVM evaluation
-    cm = confusion_matrix(all_y_true, all_y_pred)
-    plt.figure(figsize=(6, 5))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=class_names, yticklabels=class_names)
-    plt.xlabel('Predicted')
-    plt.ylabel('True')
-    plt.title(f'Fine-Tuned Latent Space SVM (mu)')
-    sns.despine(trim=True)
-    plt.tight_layout()
-    plt.show()
-
-    # Classification report
     if return_balanced_acc:
         score = balanced_accuracy_score(all_y_true, all_y_pred)
-        return score, None  # second value is None since you're not using F1
+        return score, None
     else:
         report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
         acc = report['accuracy']
         f1_weighted = report['weighted avg']['f1-score']
         return acc, f1_weighted
-
 
 
 def get_NM_mu_strides(vae, NM_loader, healthy_loader, device, add_meta=None):

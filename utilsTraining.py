@@ -161,12 +161,14 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
 
             if (class_labels == -1).any():
                 print("Warning: There are samples with class labels not in mapping.")
+                # continue
 
             optimizer.zero_grad()
             x_recon, z, mu, log_var, pred_gait_speed = vae(data)
             class_logits = classifier(mu)
 
             # Classification loss
+            # class_loss = F.cross_entropy(class_logits, class_labels) * delta
             if valid_mask.any():
                 class_logits = classifier(mu[valid_mask])  # restrict to valid subset
                 class_loss = F.cross_entropy(class_logits, class_labels[valid_mask]) * delta
@@ -203,10 +205,18 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
 
                 if (class_labels == -1).any():
                     print("Warning: There are samples with class labels not in mapping.")
+                    # continue
 
                 x_recon, z, mu, log_var, pred_gait_speed = vae(data, use_reparam=False)
                 class_logits = classifier(mu)
-                class_loss = F.cross_entropy(class_logits, class_labels) * delta
+
+                valid_mask = class_labels != -1
+                if valid_mask.any():
+                    class_logits = classifier(mu[valid_mask])
+                    class_loss = F.cross_entropy(class_logits, class_labels[valid_mask]) * delta
+                else:
+                    class_loss = torch.tensor(0.0, device=device)
+
                 val_class_loss += class_loss.item()
 
                 vae_loss, (recon_l, kl_l, gs_l) = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
