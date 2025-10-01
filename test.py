@@ -22,6 +22,7 @@ import os
 import random
 import math
 import copy
+import matplotlib as mpl
 
 
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
@@ -296,30 +297,30 @@ model.load_state_dict(torch.load(savepath, weights_only=True))
 # # train_MAE_NM, val_MAE_NM = uTraining.print_joint_reconstruction_mae_list(model, loader_NM, loader_NM, device, all_angles, analysis_angles)
 # # print()
 #
-# %% Save a random stride of the dataloader
-healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
-
-# %%
-randomStridePath = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride.mot"
-randomStridePath_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride_recon.mot"
-
-filter_stride = False
-
-stride_printing_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
-# stride_printing_dataset = NM_dataset
-stride_printing_loader = makeDataset_no_split(stride_printing_dataset, analysis_angles)
-
-mu = save_random_stride(model, stride_printing_loader, all_angles, randomStridePath, randomStridePath_recon, device, from_all_batches=True, filter=filter_stride)
-# convert mu to numpy
-mu = mu.cpu().numpy().flatten()
-# get the healthy mu set
-# print the dmu distance from healthy
-dmu_distance = uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu)
-print(f"Distance from healthy mu: {dmu_distance:.2f}")
-
-# %%
-has_HeCP1 = 'HOA098' in set(val_loader.dataset.metadata['patientId'].astype(str).unique())
-print(has_HeCP1)
+# # %% Save a random stride of the dataloader
+# healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
+#
+# # %%
+# randomStridePath = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride.mot"
+# randomStridePath_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\random_stride_recon.mot"
+#
+# filter_stride = False
+#
+# stride_printing_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
+# # stride_printing_dataset = NM_dataset
+# stride_printing_loader = makeDataset_no_split(stride_printing_dataset, analysis_angles)
+#
+# mu = save_random_stride(model, stride_printing_loader, all_angles, randomStridePath, randomStridePath_recon, device, from_all_batches=True, filter=filter_stride)
+# # convert mu to numpy
+# mu = mu.cpu().numpy().flatten()
+# # get the healthy mu set
+# # print the dmu distance from healthy
+# dmu_distance = uTraining.get_normalized_mahalanobis_distance(mu, healthy_mu)
+# print(f"Distance from healthy mu: {dmu_distance:.2f}")
+#
+# # %%
+# has_HeCP1 = 'HOA098' in set(val_loader.dataset.metadata['patientId'].astype(str).unique())
+# print(has_HeCP1)
 # %%
 # # # barplot of mu
 # #
@@ -335,6 +336,7 @@ print(has_HeCP1)
 #
 # # %% In-depth analysis of the model
 # # uTraining.print_joint_reconstruction_mae_list(model, train_loader, val_loader, device, all_angles, all_angles)
+# # uTraining.print_joint_reconstruction_mae_list(model, loader_parkinson, loader_DM, device, all_angles, all_angles)
 # #
 # # print()
 # # uTraining.get_peak_angle(model, train_loader, device, all_angles.index('knee_angle_ips'), True)
@@ -608,86 +610,8 @@ print()
 
 uSurgery.plot_ztransistor_hip_prediction(zTransistor, model, surgical_train_avg_pre, surgical_train_avg_post, surgical_val_avg_pre, surgical_val_avg_post, all_angles, device, 'contra')
 
-# # # print()
-# # # print("Paired T-Test for Surgical Prediction (RMSE): Training")
-# # # uSurgery.compute_paired_ttest(surgical_train_rmse, z_rmse_train, "RMSE", dataset_tag="Training")
-# # # print("Paired T-Test for Surgical Prediction (RMSE): Validation")
-# # # uSurgery.compute_paired_ttest(surgical_val_rmse, z_rmse_val, "RMSE", dataset_tag="Validation")
-# # #
-# # # print()
-# # # print("Statistical Testing for Training Set:")
-# # # uSurgery.compute_stats(surgical_train_rmse, z_rmse_train_surgery, z_rmse_train, dataset_tag="Training")
-# # # print()
-# # # print("Statistical Testing for Validation Set:")
-# # # uSurgery.compute_stats(surgical_val_rmse, z_rmse_val_surgery, z_rmse_val, dataset_tag="Validation")
-# # # print()
-# # #
-# # # # # %% Saving a random stride of surgical effect and reconstruction
-# # # # # savePath_post = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\true_post.mot"
-# # # # # savePath_post_recon = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\predicted_recon.mot"
-# # # # # savePath_surgical = r"C:\Users\MoBL2\DATA\VAE_Strides\Surgery\gen_surgical_effect.mot"
-# # # # # uSurgery.save_random_post_stride(surgical_effect, surgical_train_avg_pre, surgical_train_avg_post, savePath_post, savePath_surgical, savePath_post_recon, model, zTransistor, all_angles[:-6], device)
-# # # #
-# # # # # # %% Parkinsons Classification
-# # # # #
-# # # # # mu_dict, prepost_dict = uPD.get_mu_values(model, loader_parkinson, device)
-# # # #
-# # # # # %% Visualize with UMAP
-# # # # # uTraining.plot_latent_space(all_mu_values, true_labels, title="Latent Space UMAP Projection: Training True Class")
-# # # # # uTraining.plot_latent_space(all_mu_values_val, true_labels_val, title="Latent Space UMAP Projection: Validation True Class")
-# # # # # uTraining.plot_latent_space(all_mu_values, predicted_labels, title="Latent Space UMAP Projection: Training Pred Class")
-# # # # # uTraining.plot_latent_space(all_mu_values_val, predicted_labels_val, title="Latent Space UMAP Projection: Validation Pred Class")
-# # # #
-# # # %% compute on/off distance
-# # parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
-# # healthy_mu_values = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
-# # # save the healthy mu values to a csv file
-# # # np.save("healthy_mus.npy", healthy_mu_values.numpy())
-# # prepost_mu_values = uPD.get_prepost_mu_values(model, loader_parkinson, device)
-# # distances, delta_distances = uPD.calculate_distance_to_healthy(healthy_mu_values, prepost_mu_values)
-# #
-# # PD_dict = uPD.add_metadata(distances, parkinsons_metadata_path)
-# #
-# # PD_dict_seperate = uPD.add_metadata_separate_updrs(distances, parkinsons_metadata_path)
-# #
-# #
-# # # %% Gait Speed vs UPDRS
-# # gait_speeds = uPD.get_prepost_gait_speeds(loader_parkinson, device)
-# #
-# # uPD.plot_all_gait_speed_vs_updrs(PD_dict_seperate, gait_speeds)
-# #
-# #
-# # # %% LOSO for on and off seperately
-# # # Call the function
-# # uPD.leave_one_out_linear_regression_and_plot_OFF(prepost_mu_values, PD_dict_seperate, title="LOSO Linear Regression Mu → UPDRS (OFF)")
-# # uPD.leave_one_out_linear_regression_and_plot_ON(prepost_mu_values, PD_dict_seperate, title="LOSO Linear Regression Mu → UPDRS (ON)")
-# #
-# # # %% Redo parkinsons with averaged distance instead of mu
-# # prepost_mu_strides = uPD.get_prepost_mu_strides(model, loader_parkinson, device)
-# # PD_distances_avg, PD_distances_diff_avg = uPD.calculate_average_stride_distance_to_healthy(healthy_mu_values, prepost_mu_strides)
-# # PD_dict_avg_seperate = uPD.add_metadata_separate_updrs(PD_distances_avg, parkinsons_metadata_path)
-# # prepost_avg_mus_split = uPD.get_avg_mu_by_condition(model, loader_parkinson, device)
-# # # #
-# # # # uPD.plot_off_distance_vs_updrs(PD_dict_avg_seperate)
-# # # # uPD.plot_on_distance_vs_updrs(PD_dict_avg_seperate)
-# # # # pd_fig = uPD.plot_both_on_off_distance_vs_updrs(PD_dict_avg_seperate)
-# # # # uPD.leave_one_out_linear_regression_and_plot(prepost_mu_values, PD_dict_seperate)
-# # # #
-# # # # # save the pd fig as svg
-# # # # pd_fig.savefig("PD_regressions.svg", format="svg", bbox_inches="tight")
-# # # #
-# #
-# # # uPD.olr_classification_mu(prepost_mu_values, PD_dict_seperate, title="LOSO Linear Regression Mu → UPDRS (All Conditions)")
-# # #
-# # #
-# #
-# #
-# #
-# #
-#
-#
-#
-# # %% Neuromuscular Disorders
+
+# %% Neuromuscular Disorders
 # Load the datasets
 NM_file_path = r"C:\Users\MoBL2\DATA\AddBiomechanics\ScottNM\Metadata.csv"
 NM_features_path = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv"
@@ -718,7 +642,7 @@ ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy_noWeigh
 # # FSHD_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu)
 # # DM_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu)
 # #
-components, _ = uGDI.get_top_eigenvectors(train_loader_healthy_noWeighting, all_angles, all_angles_no_ankle, num_vectors=15)
+components, _ = uGDI.get_top_eigenvectors(train_loader_healthy_noWeighting, all_angles, all_angles_no_ankle, num_vectors=16)
 healthy_svd_avg, FSHD_svd_avg, DM_svd_avg = uNM.get_NM_svd_values(components, loader_NM, val_loader_OpenCap, all_angles, all_angles_no_ankle)
 ALL_healthy_svd = uTraining.healthy_svd_values(components, train_loader_healthy, all_angles, all_angles_no_ankle)
 #
@@ -803,8 +727,11 @@ healthy_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_
 FSHD_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, FSHD_svds)
 DM_distance_svd_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_svd, DM_svds)
 
+mpl.rcParams['svg.fonttype'] = 'none'  # To keep text as text in Illustrator
+mpl.rcParams['pdf.fonttype'] = 42
+
 fig = uNM.plot_NM_vs_metric(healthy_distance_avg, FSHD_distance_avg, DM_distance_avg, NM_file_path, metric="Deviation from Mean Unimpaired")
-# fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
+fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
 # uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Gait Speed", method="Gait Speed")
 # uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="TFT TUG", method="TFT")
 
@@ -1046,10 +973,11 @@ acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=labe
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
 
-# fig = uNM.plot_DM_vs_metric(healthy_distance_avg, DM_distance_avg, NM_file_path, metric="Deviation from Mean Unimpaired")
 
 sns.reset_defaults()
 plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
+mpl.rcParams['svg.fonttype'] = 'none'  # To keep text as text in Illustrator
+mpl.rcParams['pdf.fonttype'] = 42
 df = pd.DataFrame({
     'Feature': ['10mwt', 'mu', 'mu_FT', 'SPACER', 'parker'],
     'Balanced Accuracy': [acc_10mwt, acc_mu, acc_muFT, 0, acc_parker]
@@ -1102,6 +1030,156 @@ plt.legend(
 )
 plt.savefig("Healthy_DM_SVM_Classification.svg", format="svg", bbox_inches="tight", dpi=300)
 plt.show()
+
+# from sklearn.model_selection import StratifiedKFold
+# from sklearn.svm import SVC
+# from sklearn.metrics import balanced_accuracy_score
+# import numpy as np
+# import pandas as pd
+#
+# def flatten_subjects(subject_dicts, feature_key, label_map):
+#     """Return arrays X, y, ids keeping a stable order."""
+#     X, y, ids = [], [], []
+#     for label_str, subj_dict in subject_dicts:
+#         for pid, sample in subj_dict.items():
+#             X.append(np.atleast_1d(sample[feature_key]).astype(float))
+#             y.append(label_map[label_str])
+#             ids.append(pid)
+#     return np.vstack(X), np.array(y), np.array(ids)
+#
+# def run_svm_cv_collect_preds(subject_dicts, feature_key, label_map, n_splits=5, random_state=42):
+#     X, y, ids = flatten_subjects(subject_dicts, feature_key, label_map)
+#     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+#
+#     rows = []
+#     for fold, (tr, te) in enumerate(skf.split(X, y), start=1):
+#         clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
+#         clf.fit(X[tr], y[tr])
+#         yhat = clf.predict(X[te])
+#         for pid, yt, yp in zip(ids[te], y[te], yhat):
+#             rows.append({"pid": pid, "fold": fold, "y_true": int(yt), "y_pred": int(yp)})
+#     df = pd.DataFrame(rows).sort_values(["fold","pid"]).reset_index(drop=True)
+#
+#     bal_acc = balanced_accuracy_score(df["y_true"], df["y_pred"])
+#     return bal_acc, df
+#
+# acc_10mwt, df_10mwt = run_svm_cv_collect_preds(subject_dicts, "10mwt_features", label_map)
+# acc_parker, df_parker = run_svm_cv_collect_preds(subject_dicts, "parker_features", label_map)
+# acc_mu,     df_mu     = run_svm_cv_collect_preds(subject_dicts, "mu",              label_map)
+# acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(
+#     subject_dicts, label_map, class_names,
+#     dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]],
+#     joint_names=all_angles, vae=model, classifier=classifier_DM, device=device,
+#     numJoints=numJoints, time_steps=time_steps, num_epochs=64, scale_cache=scale_cache,
+#     save_base_path="NM_finetune_Healthy_DM", batch_size=batch_size,
+#     val_loader_OpenCap=val_loader_OpenCap, feature_key="mu", delta=8,
+#     use_class_loss=False, class_mapping=class_mapping, return_balanced_acc=True
+# )
+#
+#
+# from scipy.stats import binomtest
+# from math import isfinite
+#
+# def mcnemar_from_predictions(df_A, df_B, exact_threshold=25, use_continuity=True):
+#     """
+#     df_* must have columns: pid, fold, y_true, y_pred
+#     Returns a DataFrame of per-fold results and an aggregate result.
+#     """
+#     def mcnemar_counts(a_correct, b_correct):
+#         # a_correct/b_correct are boolean arrays for the SAME samples
+#         b01 = np.sum((a_correct == 1) & (b_correct == 0))  # A correct, B wrong
+#         b10 = np.sum((a_correct == 0) & (b_correct == 1))  # A wrong, B correct
+#         return b01, b10
+#
+#     fold_results = []
+#     for f in sorted(set(df_A["fold"]) & set(df_B["fold"])):
+#         A = df_A[df_A["fold"] == f]
+#         B = df_B[df_B["fold"] == f]
+#         # align by pid
+#         merged = A.merge(B, on="pid", suffixes=("_A","_B"))
+#         # (optional) ensure same y_true in both; if not, keep rows where they match
+#         merged = merged[merged["y_true_A"] == merged["y_true_B"]].copy()
+#         if merged.empty:
+#             continue
+#
+#         a_corr = (merged["y_pred_A"] == merged["y_true_A"]).to_numpy().astype(int)
+#         b_corr = (merged["y_pred_B"] == merged["y_true_A"]).to_numpy().astype(int)
+#         b01, b10 = mcnemar_counts(a_corr, b_corr)
+#         n_discord = b01 + b10
+#
+#         if n_discord == 0:
+#             pval = 1.0  # no discordant pairs -> no evidence of difference
+#             stat = 0.0
+#             method = "degenerate (no discordant pairs)"
+#         elif n_discord < exact_threshold:
+#             # exact binomial test on the smaller discordant cell
+#             pval = 2 * binomtest(k=min(b01,b10), n=n_discord, p=0.5, alternative='two-sided').pvalue
+#             stat = np.nan
+#             method = "exact binomial (small discordant count)"
+#         else:
+#             # chi-square with or without continuity correction
+#             diff = abs(b01 - b10)
+#             if use_continuity:
+#                 stat = (max(diff - 1, 0) ** 2) / n_discord
+#             else:
+#                 stat = (diff ** 2) / n_discord
+#             # 1 df chi-square p-value:
+#             # We can approximate via survival function of chi2 with 1 df:
+#             # but to avoid extra imports, use a rough mapping via survival function if desired.
+#             # Better: import from scipy.stats
+#             from scipy.stats import chi2
+#             pval = chi2.sf(stat, df=1)
+#             method = "chi-square (large-sample)"
+#
+#         fold_results.append({"fold": f, "b01": b01, "b10": b10, "n_discord": n_discord, "stat": stat, "pval": pval, "method": method})
+#
+#     fold_df = pd.DataFrame(fold_results)
+#
+#     # Aggregate across folds by stacking all paired samples, then doing one McNemar:
+#     Aall = df_A.copy()
+#     Ball = df_B.copy()
+#     merged_all = Aall.merge(Ball, on=["fold","pid"], suffixes=("_A","_B"))
+#     merged_all = merged_all[merged_all["y_true_A"] == merged_all["y_true_B"]]
+#     a_corr_all = (merged_all["y_pred_A"] == merged_all["y_true_A"]).to_numpy().astype(int)
+#     b_corr_all = (merged_all["y_pred_B"] == merged_all["y_true_A"]).to_numpy().astype(int)
+#     b01_all = int(np.sum((a_corr_all == 1) & (b_corr_all == 0)))
+#     b10_all = int(np.sum((a_corr_all == 0) & (b_corr_all == 1)))
+#     n_disc_all = b01_all + b10_all
+#
+#     if n_disc_all == 0:
+#         agg = {"b01": b01_all, "b10": b10_all, "n_discord": n_disc_all, "stat": 0.0, "pval": 1.0, "method": "degenerate"}
+#     elif n_disc_all < 25:
+#         pval = 2 * binomtest(k=min(b01_all,b10_all), n=n_disc_all, p=0.5, alternative='two-sided').pvalue
+#         agg = {"b01": b01_all, "b10": b10_all, "n_discord": n_disc_all, "stat": np.nan, "pval": pval, "method": "exact binomial"}
+#     else:
+#         from scipy.stats import chi2
+#         diff = abs(b01_all - b10_all)
+#         stat = (max(diff - 1, 0) ** 2) / n_disc_all  # continuity correction
+#         pval = chi2.sf(stat, df=1)
+#         agg = {"b01": b01_all, "b10": b10_all, "n_discord": n_disc_all, "stat": stat, "pval": pval, "method": "chi-square"}
+#
+#     return fold_df, agg
+#
+# # Ensure columns names match expectations for the function:
+# df_10mwt.rename(columns={"y_true":"y_true","y_pred":"y_pred"}, inplace=True)
+# df_parker.rename(columns={"y_true":"y_true","y_pred":"y_pred"}, inplace=True)
+# df_mu.rename(columns={"y_true":"y_true","y_pred":"y_pred"}, inplace=True)
+# df_muFT.rename(columns={"y_true":"y_true","y_pred":"y_pred"}, inplace=True)
+#
+# # Parker vs 10mwt
+# fold_parker, agg_parker = mcnemar_from_predictions(df_parker.add_suffix("_B").rename(columns={"pid_B":"pid","fold_B":"fold","y_true_B":"y_true","y_pred_B":"y_pred"}),
+#                                                    df_10mwt.add_suffix("_A").rename(columns={"pid_A":"pid","fold_A":"fold","y_true_A":"y_true","y_pred_A":"y_pred"}))
+# print("Parker vs 10mwt (aggregate):", agg_parker)
+#
+# # μ vs 10mwt
+# fold_mu, agg_mu = mcnemar_from_predictions(df_mu.add_suffix("_B").rename(columns={"pid_B":"pid","fold_B":"fold","y_true_B":"y_true","y_pred_B":"y_pred"}),
+#                                            df_10mwt.add_suffix("_A").rename(columns={"pid_A":"pid","fold_A":"fold","y_true_A":"y_true","y_pred_A":"y_pred"}))
+# print("mu vs 10mwt (aggregate):", agg_mu)
+#
+# # μ_FT vs 10mwt
+# fold_muFT, agg_muFT = mcnemar_from_predictions(df_muFT.add_suffix("_B").rename(columns={"pid_B":"pid","fold_B":"fold","y_true_B":"y_true","y_pred_B":"y_pred"}),
+#                                                df_10mwt.add_suffix("_A").rename(columns={"pid_A":"pid","fold_A":"fold","y_true_A":"y_true","y_pred_A":"y_pred"}))
+# print("mu_FT vs 10mwt (aggregate):", agg_muFT)
 
 
 # # # # %% Train SVMs for healthy vs FSHD
@@ -1651,60 +1729,59 @@ plt.show()
 # #
 #
 #
-# # %%
-# parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
-# healthy_mu_values = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
-#
-# prepost_mu_strides = uPD.get_prepost_mu_strides(model, loader_parkinson, device)
-# PD_distances_avg, PD_distances_diff_avg = uPD.calculate_average_stride_distance_to_healthy(healthy_mu_values, prepost_mu_strides)
-# # doing version 2 with no exclusion
-# PD_dict_avg_seperate_v2 = uPD.add_metadata_separate_updrs_v2(PD_distances_avg, parkinsons_metadata_path)
-# # These are to show that UPDRS III is similarly tracked by DMU
-# uPD.plot_off_distance_vs_updrs_v2(PD_dict_avg_seperate_v2)
-# uPD.plot_on_distance_vs_updrs_v2(PD_dict_avg_seperate_v2)
-# uPD.plot_both_on_off_distance_vs_updrs_v2(PD_dict_avg_seperate_v2)
-#
-# uPD.plot_updrs_iii_on_off_both(PD_dict_avg_seperate_v2)
-#
-# # These are the actual results by predicting UPDRS scores
-# uPD.plot_LOSO_distance_vs_updrs(PD_dict_avg_seperate_v2)
-# uPD.olr_classification_DMU(PD_dict_avg_seperate_v2)
-#
-# PD_mu_dict = uPD.add_metadata_to_mu_dict(prepost_mu_strides, parkinsons_metadata_path)
-#
-# uPD.regress_mu_to_updrs_multivariate_LOSO(PD_mu_dict)
-# uPD.olr_classification_mu(PD_mu_dict)
-#
-# # %% making a bar graph
-# # DMU goes from .37 and .43 to .63 and .65 for UPDRS II and III respectively. group by UPDRS II and III
-# import pandas as pd
-# import matplotlib.pyplot as plt
-# import seaborn as sns
-# sns.reset_defaults()
-# plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
-# # Create a DataFrame for the bar graph
-# data = {
-#     'Features': ['DMU', 'DMU', 'mu', 'mu'],
-#     'UPDRS': ['UPDRS-II', 'UPDRS-III', 'UPDRS-II', 'UPDRS-III'],
-#     'Balanced Accuracy': [0.37, 0.43, 0.63, 0.65]
-# }
-# df = pd.DataFrame(data)
-# # Create a bar plot
-# plt.figure(figsize=(4, 3.5))
-# sns.barplot(data=df, x='UPDRS', y='Balanced Accuracy', hue='Features', palette=['#2892D7', '#034C3C'])
-# plt.ylabel('UPDRS Correlation Coefficient')
-# # no x label
-# plt.xlabel('')
-# plt.title('')
-# plt.ylim(0, 0.8)
-# plt.legend(title='Features', loc='upper left')
-# plt.tight_layout()
-# # take out the top, right and bottom spines
-# sns.despine(trim=True, top=True, right=True, bottom=True)
-# plt.savefig("DMU_mu_UPDRS_bar_graph.svg", format="svg", bbox_inches="tight")
-# plt.show()
-#
-#
+# %%
+parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
+healthy_mu_values = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
+
+prepost_mu_strides = uPD.get_prepost_mu_strides(model, loader_parkinson, device)
+PD_distances_avg, PD_distances_diff_avg = uPD.calculate_average_stride_distance_to_healthy(healthy_mu_values, prepost_mu_strides)
+# doing version 2 with no exclusion
+PD_dict_avg_seperate_v2 = uPD.add_metadata_separate_updrs_v2(PD_distances_avg, parkinsons_metadata_path)
+# These are to show that UPDRS III is similarly tracked by DMU
+uPD.plot_off_distance_vs_updrs_v2(PD_dict_avg_seperate_v2)
+uPD.plot_on_distance_vs_updrs_v2(PD_dict_avg_seperate_v2)
+uPD.plot_both_on_off_distance_vs_updrs_v2(PD_dict_avg_seperate_v2)
+
+uPD.plot_updrs_iii_on_off_both(PD_dict_avg_seperate_v2)
+
+# These are the actual results by predicting UPDRS scores
+uPD.plot_LOSO_distance_vs_updrs(PD_dict_avg_seperate_v2)
+uPD.olr_classification_DMU(PD_dict_avg_seperate_v2)
+
+PD_mu_dict = uPD.add_metadata_to_mu_dict(prepost_mu_strides, parkinsons_metadata_path)
+
+uPD.regress_mu_to_updrs_multivariate_LOSO(PD_mu_dict)
+
+# %% making a bar graph
+# DMU goes from .37 and .43 to .63 and .65 for UPDRS II and III respectively. group by UPDRS II and III
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+sns.reset_defaults()
+plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
+# Create a DataFrame for the bar graph
+data = {
+    'Features': ['DMU', 'DMU', 'mu', 'mu'],
+    'UPDRS': ['UPDRS-II', 'UPDRS-III', 'UPDRS-II', 'UPDRS-III'],
+    'Balanced Accuracy': [0.37, 0.43, 0.63, 0.65]
+}
+df = pd.DataFrame(data)
+# Create a bar plot
+plt.figure(figsize=(4, 3.5))
+sns.barplot(data=df, x='UPDRS', y='Balanced Accuracy', hue='Features', palette=['#2892D7', '#034C3C'])
+plt.ylabel('UPDRS Correlation Coefficient')
+# no x label
+plt.xlabel('')
+plt.title('')
+plt.ylim(0, 0.8)
+plt.legend(title='Features', loc='upper left')
+plt.tight_layout()
+# take out the top, right and bottom spines
+sns.despine(trim=True, top=True, right=True, bottom=True)
+plt.savefig("DMU_mu_UPDRS_bar_graph.svg", format="svg", bbox_inches="tight")
+plt.show()
+
+
 # uNM.plot_DM_vs_metric_and_accuracies(
 #     healthy_dict=healthy_distance_avg,
 #     DM_dict=DM_distance_avg,
@@ -1714,5 +1791,5 @@ plt.show()
 #     acc_muFT=acc_muFT,
 #     acc_parker=acc_parker,
 # )
-#
-# uPD.plot_updrs_bar_and_loso_regression(PD_mu_dict)
+
+uPD.plot_updrs_bar_and_loso_regression(PD_mu_dict)

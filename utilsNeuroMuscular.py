@@ -223,7 +223,7 @@ def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, me
         ax.plot([x - .15, x + .15], [y, y], color='black', linewidth=3)
 
     # Strip plot
-    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=0.6, hue="Condition",
+    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=1, hue="Condition",
                   palette=["blue", "red", "green"], ax=ax, dodge=False, order=condition_order)
 
     if metric == "Deviation from Mean Unimpaired":
@@ -242,6 +242,7 @@ def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, me
     ax.spines['right'].set_visible(False)
     ax.tick_params(axis='y', which='major', labelsize=20)
     ax.tick_params(axis='x', which='major', labelsize=24)
+    ax.set_yticks(ax.get_yticks())
 
     # Perform one-sided t-tests: Healthy vs FSHD and Healthy vs DM
     healthy_values = df_melted[df_melted["Condition"] == "Healthy"][metric]
@@ -603,6 +604,7 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     all_y_true, all_y_pred = [], []
 
+    muFT_rows = []  # Store rows for each fold
     for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_all, y_all)):
         print(f"\n=== Fold {fold_idx + 1} ===")
 
@@ -624,7 +626,7 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         vae_copy = copy.deepcopy(vae)
         classifier_copy = copy.deepcopy(classifier)
 
-        train_loader, val_loader = makeSubsetLoaders(
+        train_loader, val_loader, train_eval_loader, val_eval_loader = makeSubsetLoaders(
             dataset_paths, joint_names, train_ids, val_ids, batch_size
         )
 
@@ -636,26 +638,24 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
 
-        # load the vae with the save_path if it exists for this fold
-        if os.path.exists(save_path):
-            print(f"Loading existing model from {save_path}")
-            vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
-        else:
+        # train a new model if no saved model exists for this fold, and then load the saved model, regardless
+        if not os.path.exists(save_path):
             print(f"Training new model for fold {fold_idx + 1}")
-
             uTraining.fine_tune_vae_save_best(
                 vae_copy, classifier_copy, train_loader, val_loader,
                 device, numJoints, time_steps, num_epochs,
                 scale_cache, save_path, delta, use_class_loss=use_class_loss,
                 class_mapping=class_mapping
             )
+        vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
+        vae_copy.eval()
 
         # Extract mu from fine-tuned model
         healthy_mu_FT_tr, FSHD_mu_FT_tr, DM_mu_FT_tr = get_NM_mu_values(
-            vae_copy, train_loader, None, device, add_meta=None
+            vae_copy, train_eval_loader, None, device, add_meta=None
         )
         healthy_mu_FT_val, FSHD_mu_FT_val, DM_mu_FT_val = get_NM_mu_values(
-            vae_copy, val_loader, None, device, add_meta=None
+            vae_copy, val_eval_loader, None, device, add_meta=None
         )
 
         # Build subject dicts for TRAIN and VAL, matching your class set
@@ -696,6 +696,7 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         X_val = np.array(X_val)
         y_val = np.array(y_val)
 
+
         # (Optional) bail out if a class is missing in training for this fold
         if len(np.unique(y_train)) < len(class_names):
             print(f"Warning: missing class in training for fold {fold_idx + 1}; skipping SVM.")
@@ -709,9 +710,26 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
             all_y_true.extend(y_val.tolist())
             all_y_pred.extend(y_pred.tolist())
 
+            # inside run_finetune_and_svm_on_mu, after computing y_pred on X_val / y_val
+            # ensure you also have the corresponding val PIDs in order:
+            val_pid_list = []
+            for label_str, subj_dict in subject_dicts_FT_val:
+                for pid, sample in subj_dict.items():
+                    val_pid_list.append(pid)
+
+            # store rows for later
+            fold_rows = []
+            for pid, yt, yp in zip(val_pid_list, y_val.tolist(), y_pred.tolist()):
+                fold_rows.append({"pid": pid, "fold": fold_idx + 1, "y_true": int(yt), "y_pred": int(yp)})
+
+            # accumulate across folds outside the loop
+            # (define muFT_rows = [] before the fold loop)
+            muFT_rows.extend(fold_rows)
+
+    df_muFT = pd.DataFrame(muFT_rows).sort_values(["fold", "pid"]).reset_index(drop=True)
     if return_balanced_acc:
         score = balanced_accuracy_score(all_y_true, all_y_pred)
-        return score, None
+        return score, df_muFT
     else:
         report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
         acc = report['accuracy']

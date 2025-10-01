@@ -341,7 +341,7 @@ def compute_stats(surgical_rmse, z_rmse_surgery, z_rmse_foundational, dataset_ta
     df_melted = df.melt(id_vars=["Patient ID"], var_name="Method", value_name="RMSE")
 
     # Set Seaborn style
-    sns.set_style("whitegrid")
+    sns.set_style("ticks")
 
     # Create the violin plot
     plt.figure(figsize=(8, 6))
@@ -415,16 +415,16 @@ def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, da
         ax1.plot([x, x], [y - std, y + std], color='black', linewidth=3)
         ax1.plot([x - width / 2, x + width / 2], [y, y], color='black', linewidth=3)
 
-    sns.stripplot(x="Method", y=distance_metric, data=df_melted, jitter=0.1, alpha=0.6, hue="Method",
+    sns.stripplot(x="Method", y=distance_metric, data=df_melted, jitter=0.1, alpha=1, hue="Method",
                   palette=["green", "blue"], dodge=False, ax=ax1)
 
     ax1.set_title("Hip Replacement Outcome Prediction", fontsize=24)
-    ax1.set_ylabel(f"Kinematic {distance_metric} (deg)", fontsize=24)
+    ax1.set_ylabel(f"Kinematic {distance_metric} (°)", fontsize=24)
     ax1.set_xticks([0, 1])
     ax1.set_xlim(-0.5, 1.3)
     ax1.set_xticklabels(['Average Effect \nof Surgery', 'VAE-based \nPrediction'], fontsize=24)
     ax1.grid(False, axis='y')
-    ax1.set_ylim(None, df_melted[distance_metric].max() * 1.1)
+    ax1.set_ylim(2, df_melted[distance_metric].max() * 1.1)
 
     if significant:
         ymax = df_melted[distance_metric].max()

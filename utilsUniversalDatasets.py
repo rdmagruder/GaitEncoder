@@ -464,19 +464,14 @@ def load_normalization_params(filepath):
     params = torch.load(filepath)
     return params['mean'], params['std']
 
-def makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size=64):
+def makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size=64,
+                      seed=42, num_workers=0):
     """
-    Create train and validation DataLoaders using patient ID subsets.
-
-    Args:
-        dataset_paths (list of str): Paths to patient folders.
-        joint_names (list of str): Joint names to include.
-        train_ids (list of str): Patient IDs for training set.
-        val_ids (list of str): Patient IDs for validation set.
-        batch_size (int): Batch size for DataLoaders.
-
     Returns:
-        train_loader, val_loader
+        train_loader   : uses WeightedRandomSampler (for training)
+        val_loader     : sequential, no shuffle (for validation during training)
+        train_eval_loader: sequential, no sampler (for deterministic μ extraction on training set)
+        val_eval_loader  : sequential, no sampler (for deterministic μ extraction on val set)
     """
     def collect_subset(ids):
         features, metadata, masks = [], [], []
@@ -493,32 +488,87 @@ def makeSubsetLoaders(dataset_paths, joint_names, train_ids, val_ids, batch_size
         full_metadata = pd.concat(metadata, ignore_index=True)
         return CustomDataset(features, full_metadata, masks)
 
-    # Build train and val datasets
+    # Build datasets
     train_dataset = collect_subset(train_ids)
-    val_dataset = collect_subset(val_ids)
+    val_dataset   = collect_subset(val_ids)
 
-    # Build samplers (weighted by patient stride counts)
+    # ---- Reproducible worker seeding + generators ----
+    def _seed_worker(worker_id):
+        wseed = (seed + worker_id) % (2**32)
+        np.random.seed(wseed)
+        random.seed(wseed)
+
+    g_sampler = torch.Generator()
+    g_sampler.manual_seed(seed)   # controls WeightedRandomSampler draws
+
+    g_loader = torch.Generator()
+    g_loader.manual_seed(seed)    # controls DataLoader shuffles (if any)
+
+    # ---- Training sampler (weighted) ----
     train_patient_ids = train_dataset.metadata['patientId'].values
     unique_ids, counts = np.unique(train_patient_ids, return_counts=True)
     weights_by_patient = {pid: 1.0 / count for pid, count in zip(unique_ids, counts)}
     sample_weights = [weights_by_patient[pid] for pid in train_patient_ids]
 
-    train_sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+    train_sampler = WeightedRandomSampler(
+        sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True,
+        generator=g_sampler,      # <-- critical for reproducibility
+    )
 
-    # Dataloaders
-    train_loader = DataLoader(train_dataset,
-                              batch_size=batch_size,
-                              sampler=train_sampler,
-                              collate_fn=custom_collate_fn,
-                              pin_memory=True)
+    # ---- Loaders ----
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        sampler=train_sampler,
+        collate_fn=custom_collate_fn,
+        pin_memory=True,
+        num_workers=num_workers,
+        worker_init_fn=_seed_worker,
+        generator=g_loader,
+        persistent_workers=False,
+    )
 
-    val_loader = DataLoader(val_dataset,
-                            batch_size=batch_size,
-                            shuffle=False,
-                            collate_fn=custom_collate_fn,
-                            pin_memory=True)
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,                     # eval during training
+        collate_fn=custom_collate_fn,
+        pin_memory=True,
+        num_workers=num_workers,
+        worker_init_fn=_seed_worker,
+        generator=g_loader,
+        persistent_workers=False,
+    )
 
-    return train_loader, val_loader
+    # ---- Deterministic loaders for μ extraction (NO sampler, NO shuffle) ----
+    train_eval_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=custom_collate_fn,
+        pin_memory=True,
+        num_workers=num_workers,
+        worker_init_fn=_seed_worker,
+        generator=g_loader,
+        persistent_workers=False,
+    )
+
+    val_eval_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=custom_collate_fn,
+        pin_memory=True,
+        num_workers=num_workers,
+        worker_init_fn=_seed_worker,
+        generator=g_loader,
+        persistent_workers=False,
+    )
+
+    return train_loader, val_loader, train_eval_loader, val_eval_loader
+
 
 def makeLOSO_Loaders(dataset_paths, joint_names, LOSO_id, batch_size=64):
     """

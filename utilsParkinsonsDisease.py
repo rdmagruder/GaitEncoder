@@ -808,21 +808,24 @@ def plot_updrs_iii_on_off_both(patient_dict, title="Distance to Healthy vs. UPDR
 
         sns.regplot(
             x="UPDRS-III", y="Distance to Healthy", data=df,
-            ax=ax, scatter_kws={"s": 50}, line_kws={"color": "green"}
+            ax=ax, scatter_kws={"s": 50, "color": "blue", "alpha": 1},
+            line_kws={"color": "black"}
         )
         r, p = pearsonr(df["UPDRS-III"], df["Distance to Healthy"])
-        ax.annotate(f"r = {r:.2f}\np = {p:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
-                    fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
-        ax.set_title(label, fontsize=14)
+        ax.annotate(f"r = {r:.2f}\np = {p:.3f}", xy=(0.05, 1), xycoords="axes fraction",
+                    fontsize=12)
+        # ax.set_title(label, fontsize=14)
         ax.set_xlabel("UPDRS-III")
         if ax == axes[0]:
             ax.set_ylabel("Distance to Healthy")
         else:
             ax.set_ylabel("")
 
-    sns.despine(trim=True)
+    sns.despine(top=True, right=True)
     plt.suptitle(title, fontsize=16, weight="bold", y=1.05)
     plt.tight_layout()
+    # save figure as svg
+    plt.savefig("updrs_iii_on_off_both.svg", format="svg", bbox_inches="tight", dpi=300)
     plt.show()
 
 def plot_LOSO_distance_vs_updrs(patient_dict, title="LOSO: Distance to Healthy vs. UPDRS"):
@@ -2088,7 +2091,7 @@ def fine_tune_PD_LOSO_regression(vae, regressor, train_loader, val_loader, devic
 
     return avg_pred, avg_true
 
-def plot_updrs_bar_and_loso_regression(patient_dict, save_path="UPDRS_Comparison_LOSO.svg"):
+def plot_updrs_bar_and_loso_regression(patient_dict, save_path="UPDRS_Comparison_LOSO2.svg"):
     """
     Creates a 2-panel figure:
     - Left: Bar plot comparing DMU vs μ for UPDRS-II and UPDRS-III correlation.
@@ -2187,3 +2190,4 @@ def plot_updrs_bar_and_loso_regression(patient_dict, save_path="UPDRS_Comparison
     plt.tight_layout()
     fig.savefig(save_path, format='svg', bbox_inches='tight', dpi=300)
     plt.show()
+
