@@ -160,6 +160,14 @@ joint_names = [
 ]
 ```
 
+### Changing Time Steps Per Stride
+
+The script assumes 24 time points per stride (gait cycle). If your data uses a different number of time points, update the constant at the top of the script:
+
+```python
+TIME_STEPS_PER_STRIDE = 24  # Change this to match your data
+```
+
 ### Changing Model Architecture
 
 To use a different model architecture, update these parameters in `main()`:

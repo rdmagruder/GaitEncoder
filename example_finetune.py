@@ -27,10 +27,16 @@ from collections import defaultdict
 from torch.utils.data import DataLoader, Dataset, Subset
 import random
 import copy
+import matplotlib.pyplot as plt
+import seaborn as sns
 
 # Import utilities from the project
 import utilsModels as uModels
 import utilsTraining as uTraining
+
+# Constants
+TIME_STEPS_PER_STRIDE = 24
+VARIANCE_THRESHOLD = 1e-6
 
 # Set random seeds for reproducibility
 def set_seed(seed=42):
@@ -60,13 +66,15 @@ class CustomDataset(Dataset):
         self.features = np.concatenate(features, axis=0)
         self.metadata = metadata.reset_index(drop=True)
         self.mask = []
-        stride_start = 0
         for i in range(len(mask)):
             num_strides = features[i].shape[0]
-            mask[i] = mask[i][0,:]
-            repeated_mask = np.repeat(mask[i][None, :], num_strides, axis=0)
+            # Ensure mask is 2D and extract first row
+            if mask[i].ndim == 1:
+                mask_row = mask[i]
+            else:
+                mask_row = mask[i][0,:]
+            repeated_mask = np.repeat(mask_row[None, :], num_strides, axis=0)
             self.mask.append(repeated_mask)
-            stride_start += num_strides
         self.mask = np.concatenate(self.mask, axis=0)
 
     def __len__(self):
@@ -100,10 +108,10 @@ def load_subject_data(subject_folder):
     else:
         raise FileNotFoundError(f"DataFrame or MetaData file not found in {subject_folder}")
 
-    # Ensure metadata rows match dataframe rows (dataframe rows should be divisible by 24)
-    if len(dataframe) % 24 != 0:
-        raise ValueError(f"Dataframe length is not a multiple of 24 in {subject_folder}")
-    if len(metadata) != (len(dataframe) / 24):
+    # Ensure metadata rows match dataframe rows (dataframe rows should be divisible by TIME_STEPS_PER_STRIDE)
+    if len(dataframe) % TIME_STEPS_PER_STRIDE != 0:
+        raise ValueError(f"Dataframe length is not a multiple of {TIME_STEPS_PER_STRIDE} in {subject_folder}")
+    if len(metadata) != (len(dataframe) // TIME_STEPS_PER_STRIDE):
         raise ValueError(f"Segment count mismatch between metadata and dataframe in {subject_folder}")
 
     return dataframe, metadata
@@ -140,12 +148,12 @@ def load_dataset_from_folder(dataset_path, joint_names):
                     if col not in joint_names:
                         masked_features[col] = 0
                 
-                n_strides = len(masked_features) // 24
-                reshaped_features = masked_features.values.reshape(n_strides, 24, -1)
+                n_strides = len(masked_features) // TIME_STEPS_PER_STRIDE
+                reshaped_features = masked_features.values.reshape(n_strides, TIME_STEPS_PER_STRIDE, -1)
                 
                 # Compute mask - check for zero variance
                 stride_variances = np.var(reshaped_features, axis=1)
-                zero_var_anywhere = np.any(stride_variances < 1e-6, axis=0)
+                zero_var_anywhere = np.any(stride_variances < VARIANCE_THRESHOLD, axis=0)
                 mask = (~zero_var_anywhere).astype(np.float32)
                 
                 patient_data[patient_id]["features"].append(reshaped_features)
@@ -260,8 +268,12 @@ def load_pretrained_model(model_path, mean_path, std_path, input_dim, hidden_lay
         normalize=(mean, std)
     ).to(device)
     
-    # Load pre-trained weights
-    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+    # Load pre-trained weights with backward compatibility
+    try:
+        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+    except TypeError:
+        # Fallback for older PyTorch versions that don't support weights_only
+        model.load_state_dict(torch.load(model_path, map_location=device))
     
     return model, mean, std
 
@@ -289,11 +301,15 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100, learning_rat
     print(f"\nFine-tuning model for {num_epochs} epochs...")
     train_losses, val_losses, loss_dict = uTraining.train_vae_save_best(
         model, optimizer, train_loader, val_loader, device, 
-        model.encoder.fc_mu.in_features // 24, 24, num_epochs, scale_cache, save_path
+        model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE, TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path
     )
     
-    # Load best model
-    model.load_state_dict(torch.load(save_path, weights_only=True))
+    # Load best model with backward compatibility
+    try:
+        model.load_state_dict(torch.load(save_path, weights_only=True))
+    except TypeError:
+        # Fallback for older PyTorch versions that don't support weights_only
+        model.load_state_dict(torch.load(save_path))
     print(f"Fine-tuning complete. Model saved to {save_path}")
     
     return model
@@ -405,9 +421,6 @@ def loso_regression(mu_dict, title="LOSO: Regression μ → KCF"):
     print(f"  Pearson r: {r:.4f}, p-value: {p:.4f}")
     
     # Plot results
-    import matplotlib.pyplot as plt
-    import seaborn as sns
-    
     plt.figure(figsize=(8, 6))
     sns.regplot(x=y_true_all, y=y_pred_all, scatter_kws={"s": 50}, 
                 line_kws={"color": "green"})
