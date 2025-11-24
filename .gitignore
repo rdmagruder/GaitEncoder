@@ -6,3 +6,4 @@
 # files xml
 *.xml
 /.idea
+__pycache__/
