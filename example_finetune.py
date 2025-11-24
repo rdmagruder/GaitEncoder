@@ -1,0 +1,965 @@
+"""
+Example script for fine-tuning the gVAE model with your own data.
+
+This script demonstrates:
+1. Loading a pre-trained VAE model and normalization parameters
+2. Loading data from a folder
+3. 5-fold CV over VAE fine-tuning hyperparameters (alpha, beta, gamma, lr)
+4. Fine-tuning the model with the best hyperparameters on an 80-20 train/validation split by strides
+5. Using LOSO (Leave-One-Subject-Out) cross-validation to train a regressor
+6. Predicting 'KCF' labels and calculating aggregated R² score
+
+Usage:
+    python example_finetune.py --data_folder /path/to/your/data
+"""
+
+import os
+import argparse
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from pathlib import Path
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score
+from scipy.stats import pearsonr
+from collections import defaultdict
+from torch.utils.data import DataLoader, Dataset
+import random
+import copy
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# NEW: for 5-fold CV
+from sklearn.model_selection import KFold
+
+# Import utilities from the project
+import utilsModels as uModels
+import utilsTraining as uTraining
+
+import umap.umap_ as umap
+from sklearn.preprocessing import LabelEncoder
+
+
+# Constants
+TIME_STEPS_PER_STRIDE = 24
+VARIANCE_THRESHOLD = 1e-6
+
+# Set random seeds for reproducibility
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+set_seed(42)
+
+# Device configuration
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+
+# ============================================================================
+# Data Loading Functions
+# ============================================================================
+
+class CustomDataset(Dataset):
+    """
+    Custom Dataset to hold features, labels, and metadata.
+    """
+    def __init__(self, features, metadata, mask):
+        self.features = np.concatenate(features, axis=0)
+        self.metadata = metadata.reset_index(drop=True)
+        self.mask = []
+        for i in range(len(mask)):
+            num_strides = features[i].shape[0]
+            # Ensure mask is 2D and extract first row
+            if mask[i].ndim == 1:
+                mask_row = mask[i]
+            elif mask[i].ndim == 2:
+                mask_row = mask[i][0, :]
+            else:
+                raise ValueError(f"Expected mask to be 1D or 2D, got {mask[i].ndim}D")
+
+            # Validate mask size matches feature dimensions
+            expected_features = features[i].shape[2]
+            if len(mask_row) != expected_features:
+                raise ValueError(f"Mask size {len(mask_row)} doesn't match feature size {expected_features}")
+
+            repeated_mask = np.repeat(mask_row[None, :], num_strides, axis=0)
+            self.mask.append(repeated_mask)
+        self.mask = np.concatenate(self.mask, axis=0)
+
+    def __len__(self):
+        return len(self.features)
+
+    def __getitem__(self, idx):
+        return {
+            'features': torch.tensor(self.features[idx], dtype=torch.float32),
+            'metadata': self.metadata.iloc[idx].to_dict(),
+            'mask': torch.tensor(self.mask[idx], dtype=torch.float32)
+        }
+
+
+def custom_collate_fn(batch):
+    features = torch.stack([b['features'] for b in batch])
+    metadata = [b['metadata'] for b in batch]
+    mask = torch.stack([b['mask'] for b in batch])
+    return {'features': features, 'metadata': metadata, 'mask': mask}
+
+
+def load_subject_data(subject_folder):
+    """
+    Load DataFrame.csv and MetaData.csv for a single subject.
+    """
+    dataframe_file = next(Path(subject_folder).glob("*_DataFrame*.csv"), None)
+    metadata_file = next(Path(subject_folder).glob("*_MetaData*.csv"), None)
+
+    if dataframe_file and metadata_file:
+        dataframe = pd.read_csv(dataframe_file)
+        metadata = pd.read_csv(metadata_file)
+    else:
+        raise FileNotFoundError(f"DataFrame or MetaData file not found in {subject_folder}")
+
+    # Ensure metadata rows match dataframe rows (dataframe rows should be divisible by TIME_STEPS_PER_STRIDE)
+    if len(dataframe) % TIME_STEPS_PER_STRIDE != 0:
+        raise ValueError(f"Dataframe length is not a multiple of {TIME_STEPS_PER_STRIDE} in {subject_folder}")
+    if len(metadata) != (len(dataframe) // TIME_STEPS_PER_STRIDE):
+        raise ValueError(f"Segment count mismatch between metadata and dataframe in {subject_folder}")
+
+    return dataframe, metadata
+
+
+def load_dataset_from_folder(dataset_path, joint_names):
+    """
+    Load all subject data from a folder.
+
+    Args:
+        dataset_path: Path to folder containing subject subfolders
+        joint_names: List of joint names to use
+
+    Returns:
+        patient_data: Dictionary with patient IDs as keys
+    """
+    patient_data = defaultdict(lambda: {"features": [], "metadata": [], "masks": []})
+
+    # Define columns to exclude
+    exclude_columns = {"knee_angle_r_beta", "knee_angle_l_beta"}
+
+    for subject_folder in os.listdir(dataset_path):
+        subject_path = os.path.join(dataset_path, subject_folder)
+        if os.path.isdir(subject_path):
+            try:
+                # Load subject data
+                features, metadata = load_subject_data(subject_path)
+                patient_id = metadata['patientId'].iloc[0]
+
+                # Remove unwanted columns from features
+                keep_columns = [col for col in features.columns if col not in exclude_columns]
+                masked_features = features[keep_columns].copy()
+                for col in keep_columns:
+                    if col not in joint_names:
+                        masked_features[col] = 0
+
+                n_strides = len(masked_features) // TIME_STEPS_PER_STRIDE
+                reshaped_features = masked_features.values.reshape(n_strides, TIME_STEPS_PER_STRIDE, -1)
+
+                # Compute mask - check for zero variance
+                stride_variances = np.var(reshaped_features, axis=1)
+                zero_var_anywhere = np.any(stride_variances < VARIANCE_THRESHOLD, axis=0)
+                mask = (~zero_var_anywhere).astype(np.float32)
+
+                patient_data[patient_id]["features"].append(reshaped_features)
+                patient_data[patient_id]["metadata"].append(metadata)
+                patient_data[patient_id]["masks"].append(mask)
+
+            except Exception as e:
+                print(f"Error loading data for {subject_folder}: {e}")
+
+    # Combine features and metadata for each patient
+    for patient_id, data in patient_data.items():
+        data["features"] = np.vstack(data["features"])
+        data["metadata"] = pd.concat(data["metadata"], ignore_index=True)
+        data["mask"] = np.vstack(data["masks"])
+
+    return patient_data
+
+
+# NEW: helper to get combined arrays for CV / splitting
+def combine_patient_data(patient_data):
+    """
+    Combine all patient data into single feature/metadata/mask arrays.
+    Ensures that there is ONE mask row per stride, matching features.shape[0].
+    """
+    all_features = []
+    all_metadata = []
+    all_masks = []
+
+    for _, data in patient_data.items():
+        feats = data["features"]          # (n_strides, T, F)
+        meta = data["metadata"]           # length n_strides
+        mask_arr = data["mask"]           # (n_files, F) or (F,)
+
+        n_strides = feats.shape[0]
+
+        # Get a 1D mask row (per feature)
+        if mask_arr.ndim == 1:
+            mask_row = mask_arr
+        elif mask_arr.ndim == 2:
+            mask_row = mask_arr[0, :]
+        else:
+            raise ValueError(f"Unexpected mask shape {mask_arr.shape}; expected 1D or 2D.")
+
+        if mask_row.shape[0] != feats.shape[2]:
+            raise ValueError(
+                f"Mask length {mask_row.shape[0]} does not match feature dim {feats.shape[2]}"
+            )
+
+        # Repeat this mask for each stride of this patient
+        repeated_mask = np.repeat(mask_row[None, :], n_strides, axis=0)  # (n_strides, F)
+
+        all_features.append(feats)
+        all_metadata.append(meta)
+        all_masks.append(repeated_mask)
+
+    combined_features = np.vstack(all_features)            # (N_strides_total, T, F)
+    combined_metadata = pd.concat(all_metadata, ignore_index=True)
+    combined_masks = np.vstack(all_masks)                  # (N_strides_total, F)
+
+    # Sanity check
+    assert combined_features.shape[0] == combined_masks.shape[0] == len(combined_metadata), \
+        "Mismatch: strides, masks, and metadata must have same length."
+
+    return combined_features, combined_metadata, combined_masks
+
+
+
+def split_by_strides(patient_data, train_ratio=0.80):
+    """
+    Split dataset 80-20 by strides (not by participants).
+    All participant data is combined.
+
+    Args:
+        patient_data: Dictionary of patient data
+        train_ratio: Ratio of training data (default 0.80)
+
+    Returns:
+        train_loader, val_loader
+    """
+    combined_features, combined_metadata, combined_masks = combine_patient_data(patient_data)
+
+    # Split by strides
+    n_strides = len(combined_features)
+    indices = np.arange(n_strides)
+    np.random.shuffle(indices)
+
+    split_idx = int(n_strides * train_ratio)
+    train_indices = indices[:split_idx]
+    val_indices = indices[split_idx:]
+
+    # Create datasets
+    train_features = [combined_features[train_indices]]
+    train_metadata = combined_metadata.iloc[train_indices]
+    train_masks = [combined_masks[train_indices]]
+
+    val_features = [combined_features[val_indices]]
+    val_metadata = combined_metadata.iloc[val_indices]
+    val_masks = [combined_masks[val_indices]]
+
+    # Create dataloaders
+    train_dataset = CustomDataset(train_features, train_metadata, train_masks)
+    val_dataset = CustomDataset(val_features, val_metadata, val_masks)
+
+    train_loader = DataLoader(
+        train_dataset, batch_size=64, shuffle=True,
+        collate_fn=custom_collate_fn, pin_memory=True
+    )
+    val_loader = DataLoader(
+        val_dataset, batch_size=64, shuffle=False,
+        collate_fn=custom_collate_fn, pin_memory=True
+    )
+
+    return train_loader, val_loader
+
+
+# ============================================================================
+# Model Fine-tuning Functions
+# ============================================================================
+
+def load_pretrained_model(model_path, mean_path, std_path, input_dim, hidden_layers, z_dims,
+                          dropout=0.1, use_gs_regressor=True):
+    """
+    Load pre-trained VAE model and normalization parameters.
+
+    Args:
+        model_path: Path to saved model weights
+        mean_path: Path to normalization mean
+        std_path: Path to normalization std
+        input_dim: Input dimension (num_joints * time_steps)
+        hidden_layers: List of hidden layer sizes
+        z_dims: Latent dimension size
+        dropout: Dropout rate
+        use_gs_regressor: Whether to use gait speed regressor
+
+    Returns:
+        model, mean, std
+    """
+    # Load normalization parameters
+    mean = torch.tensor(np.load(mean_path), dtype=torch.float32).to(device)
+    std = torch.tensor(np.load(std_path), dtype=torch.float32).to(device)
+    std[std == 0] = 1e-6  # Prevent division by zero
+
+    # Create model
+    model = uModels.VariationalAutoEncoder(
+        input_dim,
+        hidden_layers,
+        z_dims,
+        dropout=dropout,
+        num_masked=0,
+        timepoint_mask=0,
+        use_gs_regressor=use_gs_regressor,
+        normalize=(mean, std)
+    ).to(device)
+
+    # Load pre-trained weights with backward compatibility
+    try:
+        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+    except TypeError:
+        # Fallback for older PyTorch versions that don't support weights_only
+        model.load_state_dict(torch.load(model_path, map_location=device))
+
+    return model, mean, std
+
+
+def finetune_model(model, train_loader, val_loader, num_epochs=100,
+                   learning_rate=1e-4, alpha=4, beta=1, gamma=1,
+                   save_path="finetuned_model.pth", plot_loss=False):
+    """
+    Fine-tune the VAE model on new data.
+
+    Args:
+        model: Pre-trained VAE model
+        train_loader: Training data loader
+        val_loader: Validation data loader
+        num_epochs: Number of epochs to train
+        learning_rate: Learning rate
+        alpha, beta, gamma: Loss weights
+        save_path: Path to save fine-tuned model
+        plot_loss (bool): If True, plot validation loss curve (final tuning only).
+    """
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-6)
+    scale_cache = (alpha, beta, gamma, "MAE")
+
+    print(f"\nFine-tuning model for {num_epochs} epochs...")
+    train_losses, val_losses, loss_dict = uTraining.train_vae_save_best(
+        model, optimizer, train_loader, val_loader, device,
+        model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
+        TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path
+    )
+
+    # Only plot if explicitly requested (avoids clutter during CV)
+    if plot_loss:
+        try:
+            epochs = np.arange(1, len(val_losses) + 1)
+            plt.figure(figsize=(6, 4))
+            plt.plot(epochs, val_losses, marker="o")
+            plt.xlabel("Epoch")
+            plt.ylabel("Validation loss")
+            plt.title("Final fine-tuning: validation loss per epoch")
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            plt.savefig("finetune_val_loss.png", dpi=150, bbox_inches="tight")
+            plt.close()
+            print("Validation loss curve saved to finetune_val_loss.png")
+        except Exception as e:
+            print(f"Warning: could not plot validation loss: {e}")
+
+    # Load best model weights
+    try:
+        model.load_state_dict(torch.load(save_path, weights_only=True))
+    except TypeError:
+        model.load_state_dict(torch.load(save_path))
+
+    print(f"Fine-tuning complete. Model saved to {save_path}")
+    return model
+
+
+
+# NEW: 5-fold CV over hyperparameters
+def cross_validate_vae_hyperparams(
+    base_model,
+    pretrained_state,
+    combined_features,
+    combined_metadata,
+    combined_masks,
+    num_epochs=50,
+    batch_size=64
+):
+    """
+    Perform 5-fold CV to select best (alpha, beta, gamma, learning_rate).
+
+    Returns:
+        best_config: dict with keys 'alpha', 'beta', 'gamma', 'lr'
+    """
+    print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
+
+    # Hyperparameter grid
+    alpha_list = [8]
+    beta_list = [1]
+    gamma_list = [0, 1]
+    lr_list = [5e-5, 3e-5, 1e-5, 5e-6]
+
+    n_strides = combined_features.shape[0]
+    indices = np.arange(n_strides)
+
+    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+    best_config = None
+    best_cv_loss = float("inf")
+
+    # Iterate over hyperparameter combinations
+    for alpha in alpha_list:
+        for beta in beta_list:
+            for gamma in gamma_list:
+                for lr in lr_list:
+                    combo_name = f"alpha={alpha}, beta={beta}, gamma={gamma}, lr={lr}"
+                    print(f"\n[CV] Evaluating hyperparameters: {combo_name}")
+                    fold_losses = []
+
+                    # 5-fold CV
+                    for fold_idx, (train_idx, val_idx) in enumerate(kf.split(indices)):
+                        print(f"  Fold {fold_idx+1}/5")
+
+                        set_seed(42)
+
+                        # Fresh copy of the base (pretrained) model for each fold
+                        model = copy.deepcopy(base_model).to(device)
+                        model.load_state_dict(pretrained_state)
+
+                        # Build train/val datasets for this fold
+                        train_features = [combined_features[train_idx]]
+                        train_metadata = combined_metadata.iloc[train_idx]
+                        train_masks = [combined_masks[train_idx]]
+
+                        val_features = [combined_features[val_idx]]
+                        val_metadata = combined_metadata.iloc[val_idx]
+                        val_masks = [combined_masks[val_idx]]
+
+                        train_dataset = CustomDataset(train_features, train_metadata, train_masks)
+                        val_dataset = CustomDataset(val_features, val_metadata, val_masks)
+
+                        train_loader = DataLoader(
+                            train_dataset, batch_size=batch_size, shuffle=True,
+                            collate_fn=custom_collate_fn, pin_memory=True
+                        )
+                        val_loader = DataLoader(
+                            val_dataset, batch_size=batch_size, shuffle=False,
+                            collate_fn=custom_collate_fn, pin_memory=True
+                        )
+
+                        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
+                        scale_cache = (alpha, beta, gamma, "MAE")
+
+                        # Temporary path for this fold (overwritten each time)
+                        tmp_path = "tmp_cv_vae.pth"
+
+                        _, val_losses, _ = uTraining.train_vae_save_best(
+                            model, optimizer, train_loader, val_loader, device,
+                            model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
+                            TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path
+                        )
+
+                        best_val = float(np.min(val_losses))
+                        fold_losses.append(best_val)
+                        print(f"    Best val loss this fold: {best_val:.6f}")
+
+                    mean_cv_loss = float(np.mean(fold_losses))
+                    print(f"[CV] Hyperparameters {combo_name} → mean best val loss = {mean_cv_loss:.6f}")
+
+                    if mean_cv_loss < best_cv_loss:
+                        best_cv_loss = mean_cv_loss
+                        best_config = {
+                            "alpha": alpha,
+                            "beta": beta,
+                            "gamma": gamma,
+                            "lr": lr
+                        }
+
+    print("\n[CV] Best hyperparameters found:")
+    print(f"  alpha = {best_config['alpha']}")
+    print(f"  beta  = {best_config['beta']}")
+    print(f"  gamma = {best_config['gamma']}")
+    print(f"  lr    = {best_config['lr']}")
+    print(f"  mean best val loss = {best_cv_loss:.6f}")
+
+    return best_config
+
+def compute_reconstruction_mae(model, combined_features, joint_names, batch_size=64):
+    """
+    Compute reconstruction MAE (in degrees) across all strides, using only angle
+    DOFs (excluding time and pelvis translations).
+
+    Args:
+        model: trained VAE
+        combined_features: numpy array of shape (n_strides, T, F)
+        joint_names: list of joint names matching the feature dimension
+        batch_size: stride batch size for evaluation
+
+    Returns:
+        mae_per_stride: numpy array of shape (n_strides,) with per-stride MAE
+    """
+    model.eval()
+    features = torch.tensor(combined_features, dtype=torch.float32, device=device)
+    n_strides, T, F = features.shape
+
+    # Indices of angle variables (exclude time and pelvis translations)
+    exclude_names = {'time', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz'}
+    angle_indices = [i for i, name in enumerate(joint_names) if name not in exclude_names]
+
+    if len(angle_indices) == 0:
+        print("Warning: no angle indices found for MAE computation.")
+        return None
+
+    mae_list = []
+
+    with torch.no_grad():
+        for start in range(0, n_strides, batch_size):
+            end = start + batch_size
+            batch = features[start:end].contiguous() # (B, T, F)
+
+            # Forward pass: assume model returns (x_recon, ..., mu, ...)
+            x_recon, _, _, _, _ = model(batch, use_reparam=False)
+
+            # Restrict to angle channels
+            batch_orig = batch[..., angle_indices]
+            batch_recon = x_recon[..., angle_indices]
+
+            # Absolute error over time × channels
+            diff = torch.abs(batch_recon - batch_orig)  # (B, T, n_angles)
+            mae_stride = diff.view(diff.shape[0], -1).mean(dim=1)  # (B,)
+
+            mae_list.append(mae_stride.cpu().numpy())
+
+    mae_per_stride = np.concatenate(mae_list)
+    mean_mae = float(mae_per_stride.mean())
+    std_mae = float(mae_per_stride.std())
+
+    print(f"\nReconstruction MAE (angles only): {mean_mae:.3f} ± {std_mae:.3f} degrees")
+    return mae_per_stride
+
+def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1):
+    """
+    Compute a 2D UMAP of latent features and color points by labels.
+
+    Args:
+        mu: numpy array of shape (n_samples, z_dim)
+        labels: array-like of shape (n_samples,)
+        title: plot title
+        filename: where to save the figure (e.g. 'umap_subject.png')
+        n_neighbors, min_dist: UMAP hyperparameters
+    """
+    # Encode labels to integers for coloring
+    le = LabelEncoder()
+    y = le.fit_transform(labels)
+    classes = le.classes_
+
+    reducer = umap.UMAP(
+        n_neighbors=n_neighbors,
+        min_dist=min_dist,
+        n_components=2,
+        random_state=42
+    )
+    embedding = reducer.fit_transform(mu)  # (n_samples, 2)
+
+    plt.figure(figsize=(8, 5), constrained_layout=True)
+    # Use a discrete colormap; handles up to ~10 nicely
+    cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
+    sc = plt.scatter(embedding[:, 0], embedding[:, 1],
+                     c=y, cmap=cmap, alpha=0.6, s=10)
+
+    # Build manual legend with one entry per class
+    handles = []
+    for idx, cls in enumerate(classes):
+        handles.append(
+            plt.Line2D([0], [0], marker='o', linestyle='',
+                       markerfacecolor=cmap(idx), markeredgecolor='none',
+                       label=str(cls), markersize=8)
+        )
+
+    plt.legend(handles=handles, title=legend, bbox_to_anchor=(1.05, 1),
+               loc='upper left', borderaxespad=0.)
+    plt.xlabel("UMAP-1")
+    plt.ylabel("UMAP-2")
+    plt.title(title)
+    plt.savefig(filename, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved {title} to {filename}")
+
+def compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="original"):
+    """
+    Extract stride-level latent μ and generate UMAPs colored by:
+      - subject ID (patientId)
+      - dampening
+      - speed
+
+    Assumes combined_metadata has columns: 'patientId', 'dampening', 'speed'.
+    """
+    model.eval()
+    features = torch.tensor(combined_features, dtype=torch.float32, device=device)
+    n_strides = features.shape[0]
+
+    mu_list = []
+    batch_size = 64
+
+    with torch.no_grad():
+        for start in range(0, n_strides, batch_size):
+            end = start + batch_size
+            batch = features[start:end].contiguous()
+            _, _, mu, _, _ = model(batch, use_reparam=False)
+            mu_list.append(mu.cpu().numpy())
+
+    mu_all = np.vstack(mu_list)  # (n_strides, z_dim)
+
+    # Subject ID
+    if 'patientId' in combined_metadata.columns:
+        subj_labels = combined_metadata['patientId'].values
+        plot_umap(mu_all, subj_labels,
+                  title= f"UMAP of μ colored by Subject ID: {model_flag}",
+                    legend="Subject ID",
+                  # filename is dynamic based on model_flag
+                  filename= f"umap_subject_{model_flag}.png")
+    else:
+        print("Warning: 'patientId' column not found in metadata; skipping subject UMAP.")
+
+    # Dampening
+    if 'prepost' in combined_metadata.columns:
+        damp_labels = combined_metadata['prepost'].values
+        plot_umap(mu_all, damp_labels,
+                  title= f"UMAP of μ colored by Dampening: {model_flag}",
+                  legend="Dampening",
+                  filename= f"umap_dampening_{model_flag}.png")
+    else:
+        print("Warning: 'dampening' column not found in metadata; skipping dampening UMAP.")
+
+    # Speed
+    if 'gait_speed' in combined_metadata.columns:
+        speed_labels = combined_metadata['gait_speed'].values
+        plot_umap(mu_all, speed_labels,
+                  title= f"UMAP of μ colored by Speed: {model_flag}",
+                    legend="Speed",
+                  filename= f"umap_speed_{model_flag}.png")
+    else:
+        print("Warning: 'speed' column not found in metadata; skipping speed UMAP.")
+
+# ============================================================================
+# LOSO Regression Functions
+# ============================================================================
+
+def extract_mu_values(model, patient_data):
+    """
+    Extract latent space (mu) values for each patient.
+
+    Args:
+        model: Trained VAE model
+        patient_data: Dictionary of patient data
+
+    Returns:
+        Dictionary mapping patient_id to (mu_values, kcf_values)
+    """
+    model.eval()
+    mu_dict = {}
+
+    for patient_id, data in patient_data.items():
+        features = torch.tensor(data["features"], dtype=torch.float32).to(device)
+        metadata = data["metadata"]
+
+        # Check if 'KCF' column exists
+        if 'KCF' not in metadata.columns:
+            print(f"Warning: 'KCF' column not found in metadata for patient {patient_id}")
+            continue
+
+        with torch.no_grad():
+            # Process in batches to avoid memory issues
+            batch_size = 64
+            mu_list = []
+            for i in range(0, len(features), batch_size):
+                batch = features[i:i+batch_size]
+                _, _, mu, _, _ = model(batch, use_reparam=False)
+                mu_list.append(mu.cpu().numpy())
+
+            all_mu = np.vstack(mu_list)
+            kcf_values = metadata['KCF'].values
+
+            # Average mu and KCF per patient
+            avg_mu = np.mean(all_mu, axis=0)
+            avg_kcf = np.mean(kcf_values)
+
+            mu_dict[patient_id] = (avg_mu, avg_kcf)
+
+    return mu_dict
+
+
+def loso_regression(mu_dict, title="LOSO: Regression μ → KCF"):
+    """
+    Perform Leave-One-Subject-Out (LOSO) cross-validation for KCF regression.
+
+    Args:
+        mu_dict: Dictionary mapping patient_id to (mu, kcf)
+        title: Title for the plot
+
+    Returns:
+        r2_score, pearson_r, pearson_p
+    """
+    set_seed(42)
+
+    # Extract data
+    patient_ids = list(mu_dict.keys())
+    mu_values = np.array([mu_dict[pid][0] for pid in patient_ids])
+    kcf_values = np.array([mu_dict[pid][1] for pid in patient_ids])
+
+    y_true_all = []
+    y_pred_all = []
+
+    print(f"\nPerforming LOSO regression with {len(patient_ids)} subjects...")
+
+    # Leave-one-subject-out
+    for i, test_id in enumerate(patient_ids):
+        # Create train/test split
+        train_mask = np.ones(len(patient_ids), dtype=bool)
+        train_mask[i] = False
+
+        X_train = mu_values[train_mask]
+        y_train = kcf_values[train_mask]
+        X_test = mu_values[~train_mask]
+        y_test = kcf_values[~train_mask]
+
+        # Train linear regressor
+        regressor = LinearRegression()
+        regressor.fit(X_train, y_train)
+
+        # Predict
+        y_pred = regressor.predict(X_test)
+
+        y_true_all.extend(y_test)
+        y_pred_all.extend(y_pred)
+
+        print(f"  Subject {i+1}/{len(patient_ids)} ({test_id}): True KCF = {y_test[0]:.3f}, Pred KCF = {y_pred[0]:.3f}")
+
+    # Calculate metrics
+    y_true_all = np.array(y_true_all)
+    y_pred_all = np.array(y_pred_all)
+
+    r2 = r2_score(y_true_all, y_pred_all)
+    r, p = pearsonr(y_true_all, y_pred_all)
+
+    print(f"\n{title}")
+    print(f"  R² Score: {r2:.4f}")
+    print(f"  Pearson r: {r:.4f}, p-value: {p:.4f}")
+
+    # Plot results
+    plt.figure(figsize=(8, 6))
+    sns.regplot(
+        x=y_true_all, y=y_pred_all, scatter_kws={"s": 50},
+        line_kws={"color": "green"}
+    )
+    plt.xlabel("True KCF")
+    plt.ylabel("Predicted KCF")
+    plt.title(f"{title}\nR² = {r2:.4f}, r = {r:.4f}, p = {p:.4f}")
+    plt.tight_layout()
+    plt.savefig("loso_kcf_regression.png", dpi=150, bbox_inches="tight")
+    print(f"\nPlot saved to loso_kcf_regression.png")
+
+    return r2, r, p
+
+
+# ============================================================================
+# Main Function
+# ============================================================================
+
+def main(args):
+    """
+    Main function to run the fine-tuning example.
+    """
+    print("=" * 80)
+    print("Fine-tuning gVAE Model - Example Script")
+    print("=" * 80)
+
+    # Define joint names (update this to match your data)
+    joint_names = [
+        'time',
+        'pelvis_tilt', 'pelvis_list', 'pelvis_rotation',
+        'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+        'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips',
+        'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips',
+        'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra',
+        'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
+        'lumbar_extension', 'lumbar_bending', 'lumbar_rotation',
+        'arm_add_ips', 'arm_flex_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips',
+        'arm_add_contra', 'arm_flex_contra', 'arm_rot_contra', 'elbow_flex_contra', 'pro_sup_contra'
+    ]
+
+    # Model configuration
+    input_dim = len(joint_names) * 24
+    hidden_layers = [256, 128]
+    z_dims = 16
+
+    # Step 1: Load pre-trained model and normalization parameters
+    print("\n[1/5] Loading pre-trained model...")
+    model_path = os.path.join("Final_model_VAE", "vae_model_mu16.pth")
+    mean_path = os.path.join("Final_model_VAE", "mean_v01.npy")
+    std_path = os.path.join("Final_model_VAE", "std_v01.npy")
+
+    model, mean, std = load_pretrained_model(
+        model_path, mean_path, std_path, input_dim, hidden_layers, z_dims
+    )
+    pretrained_state = copy.deepcopy(model.state_dict())
+    print(f"  Model loaded successfully from {model_path}")
+
+    # Step 2: Load data from folder
+    print(f"\n[2/5] Loading data from {args.data_folder}...")
+    patient_data = load_dataset_from_folder(args.data_folder, joint_names)
+    print(f"  Loaded {len(patient_data)} subjects")
+    for pid, data in patient_data.items():
+        print(f"    - {pid}: {data['features'].shape[0]} strides")
+
+    # Combine all strides (for CV over hyperparameters AND final training)
+    combined_features, combined_metadata, combined_masks = combine_patient_data(patient_data)
+    print(f"\n  Total strides: {combined_features.shape[0]}")
+
+    print("\n  Evaluating pre-trained model reconstruction error and UMAP diagnostics...")
+    compute_reconstruction_mae(model, combined_features, joint_names)
+    compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="pretrained")
+
+    # Step 3: Hyperparameter CV for VAE fine-tuning
+    print("\n[3/5] Running 5-fold CV for VAE fine-tuning hyperparameters...")
+    if args.skip_finetuning:
+        print("  Skipping fine-tuning and CV (--skip_finetuning flag set)")
+        # fallback defaults if skipping CV
+        best_config = {
+            "alpha": 8,
+            "beta": 1,
+            "gamma": 1,
+            "lr": args.learning_rate
+        }
+    else:
+        best_config = cross_validate_vae_hyperparams(
+            base_model=model,
+            pretrained_state=pretrained_state,
+            combined_features=combined_features,
+            combined_metadata=combined_metadata,
+            combined_masks=combined_masks,
+            num_epochs=args.num_epochs,
+            batch_size=64
+        )
+
+    # Step 4: Fine-tune final model with best hyperparameters on 100% of strides
+    print("\n[4/5] Fine-tuning final model on ALL strides with best hyperparameters...")
+    if args.skip_finetuning:
+        print("  Skipping final fine-tuning (--skip_finetuning flag set)")
+    else:
+        # Build a dataset / dataloader over ALL strides
+        all_features_list = [combined_features]
+        all_metadata_df = combined_metadata
+        all_masks_list = [combined_masks]
+
+        full_dataset = CustomDataset(all_features_list, all_metadata_df, all_masks_list)
+
+        # We use the same loader for train and val here; val is only used for
+        # early stopping inside train_vae_save_best, not for downstream metrics.
+        full_loader = DataLoader(
+            full_dataset,
+            batch_size=64,
+            shuffle=True,
+            collate_fn=custom_collate_fn,
+            pin_memory=True
+        )
+
+        set_seed(42)
+        model = finetune_model(
+            model,
+            train_loader=full_loader,
+            val_loader=full_loader,   # same data; we're just selecting best epoch
+            num_epochs=args.num_epochs,
+            learning_rate=best_config["lr"],
+            alpha=best_config["alpha"],
+            beta=best_config["beta"],
+            gamma=best_config["gamma"],
+            save_path=args.save_path,
+            plot_loss=True
+        )
+
+
+
+    print("\n[5/6] Evaluating reconstruction error and UMAP diagnostics...")
+    compute_reconstruction_mae(model, combined_features, joint_names)
+    compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="finetuned")
+
+    if args.skip_loso:
+        print("\n[6/6] Skipping LOSO regression (--skip_loso flag set). Exiting.")
+        return
+
+    # Step 5: LOSO regression for KCF prediction
+    print("\n[6/6] Performing LOSO regression for KCF prediction...")
+    mu_dict = extract_mu_values(model, patient_data)
+
+    if len(mu_dict) < 2:
+        print("  ERROR: Need at least 2 subjects with KCF labels for LOSO regression")
+        return
+
+    r2, r, p = loso_regression(mu_dict, title="LOSO: Regression μ → KCF")
+
+    print("\n" + "=" * 80)
+    print("Fine-tuning Complete!")
+    print("=" * 80)
+    print(f"Final Results:")
+    print(f"  R² Score: {r2:.4f}")
+    print(f"  Pearson r: {r:.4f}, p-value: {p:.4f}")
+    print("=" * 80)
+
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Fine-tune gVAE model and perform LOSO regression for KCF prediction"
+    )
+    parser.add_argument(
+        "--data_folder",
+        type=str,
+        required=True,
+        help="Path to folder containing subject data (with subfolders for each subject)"
+    )
+    parser.add_argument(
+        "--num_epochs",
+        type=int,
+        default=100,
+        help="Number of epochs for fine-tuning / CV (default: 100)"
+    )
+    parser.add_argument(
+        "--learning_rate",
+        type=float,
+        default=1e-5,
+        help="Base learning rate (only used if --skip_finetuning, otherwise overridden by CV)"
+    )
+    parser.add_argument(
+        "--save_path",
+        type=str,
+        default="finetuned_model.pth",
+        help="Path to save fine-tuned model (default: finetuned_model.pth)"
+    )
+    parser.add_argument(
+        "--skip_finetuning",
+        action="store_true",
+        help="Skip fine-tuning and only perform LOSO regression with pre-trained model"
+    )
+    parser.add_argument(
+        "--skip_loso",
+        action="store_true",
+        help="Skip LOSO regression and only run VAE fine-tuning + diagnostics"
+    )
+
+    args = parser.parse_args()
+    main(args)
+
