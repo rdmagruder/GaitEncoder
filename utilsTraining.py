@@ -852,6 +852,17 @@ def get_mu_values(vae, data_loader, device, condition=None, prepost=None):
                 mu_values.append(mu[i].cpu().numpy())
     return np.array(mu_values)
 
+def get_gait_speeds(data_loader, condition=None, prepost=None):
+    gait_speeds = []
+    for batch in data_loader:
+        metadata = batch['metadata']
+        for i in range(len(metadata)):
+            tags = metadata[i]['subjectTags']  # e.g., ['healthy']
+            tags_prepost = metadata[i]['prepost']  # e.g., 'on'
+            if (condition is None or condition in tags) and (prepost is None or prepost == tags_prepost):
+                gait_speeds.append(metadata[i]['gait_speed'])
+    return np.array(gait_speeds)
+
 
 # Get average svd values for a healthy control group
 def healthy_svd_values(components, data_loader, all_joints, desired_joints):

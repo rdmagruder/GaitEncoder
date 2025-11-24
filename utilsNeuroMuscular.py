@@ -954,3 +954,189 @@ def plot_DM_vs_metric_and_accuracies(healthy_dict, DM_dict, path_to_metadata_csv
     plt.tight_layout()
     fig.savefig(save_path, format='svg', bbox_inches='tight', dpi=300)
     plt.show()
+
+def run_finetune_and_svm_on_mu_withDMU(subject_dicts, label_map, class_names,
+                               dataset_paths, joint_names,
+                               vae, classifier, device,
+                               numJoints, time_steps, num_epochs,
+                               scale_cache, save_base_path, batch_size,
+                               val_loader_OpenCap,
+                               feature_key='mu', delta=1,
+                               use_class_loss=False,
+                               return_balanced_acc=True,
+                               class_mapping=None):
+    """
+    Fine-tunes a VAE+classifier per fold and evaluates a new SVM in the updated latent space (mu).
+    NEW: also returns DMU dicts for held-out eval subjects per fold, using the fold's TRAIN healthy μ as reference.
+    Returns:
+        if return_balanced_acc:
+            (balanced_acc, df_muFT, healthy_distance_avg, DM_distance_avg)
+        else:
+            (acc, f1_weighted, healthy_distance_avg, DM_distance_avg)
+    The DMU dicts have shape:
+        healthy_distance_avg[pid] = {"distance": float, "avg_gait_speed": <optional or None>}
+        DM_distance_avg[pid]      = {"distance": float, "avg_gait_speed": <optional or None>}
+    """
+
+    def get_all_patient_ids(dataset_paths, joint_names):
+        all_ids = set()
+        for dataset_path in dataset_paths:
+            patient_data = load_dataset(dataset_path, joint_names)  # {pid: {...}}
+            all_ids.update(patient_data.keys())
+        return list(all_ids)
+
+    seed = 42
+    random.seed(seed); np.random.seed(seed)
+    import torch
+    torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+
+    X_all, y_all, ids_all = [], [], []
+    for label_str, subj_dict in subject_dicts:
+        for pid, sample in subj_dict.items():
+            X_all.append(sample[feature_key])
+            y_all.append(label_map[label_str])
+            ids_all.append(pid)
+    X_all, y_all, ids_all = np.array(X_all), np.array(y_all), np.array(ids_all)
+
+    # IDs available in the fine-tuning corpora
+    all_available_ids = set(get_all_patient_ids(dataset_paths, joint_names))
+
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    all_y_true, all_y_pred = [], []
+
+    muFT_rows = []  # rows for each fold for your df_muFT
+
+    # NEW: accumulate per-patient DMU distances (held-out set only)
+    healthy_distance_avg = {}  # pid -> {"distance": d, "avg_gait_speed": maybe}
+    DM_distance_avg = {}
+
+    for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_all, y_all)):
+        print(f"\n=== Fold {fold_idx + 1} ===")
+        val_ids = ids_all[val_idx].tolist()
+        val_id_set = set(val_ids)
+        train_ids = sorted([pid for pid in all_available_ids if pid not in val_id_set])
+
+        if not train_ids:
+            raise ValueError("No training IDs after exclusion of val_ids.")
+        missing_val = [pid for pid in val_ids if pid not in all_available_ids]
+        if missing_val:
+            print(f"Warning: {len(missing_val)} val_ids not found in dataset_paths (e.g., {missing_val[:3]})")
+
+        # Fine-tune
+        vae_copy = copy.deepcopy(vae)
+        classifier_copy = copy.deepcopy(classifier)
+
+        train_loader, val_loader, train_eval_loader, val_eval_loader = makeSubsetLoaders(
+            dataset_paths, joint_names, train_ids, val_ids, batch_size
+        )
+
+        save_path = f"{save_base_path}_fold{fold_idx + 1}.pth"
+
+        seed = 42
+        random.seed(seed); np.random.seed(seed)
+        torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+
+        if not os.path.exists(save_path):
+            print(f"Training new model for fold {fold_idx + 1}")
+            uTraining.fine_tune_vae_save_best(
+                vae_copy, classifier_copy, train_loader, val_loader,
+                device, numJoints, time_steps, num_epochs,
+                scale_cache, save_path, delta, use_class_loss=use_class_loss,
+                class_mapping=class_mapping
+            )
+        vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
+        vae_copy.eval()
+
+        # μ for TRAIN and VAL using the fine-tuned model
+        healthy_mu_FT_tr, FSHD_mu_FT_tr, DM_mu_FT_tr = get_NM_mu_values(
+            vae_copy, train_eval_loader, None, device, add_meta=None
+        )
+        healthy_mu_FT_val, FSHD_mu_FT_val, DM_mu_FT_val = get_NM_mu_values(
+            vae_copy, val_eval_loader, None, device, add_meta=None
+        )
+
+        # Build class-specific dicts for training/validation within this fold
+        if 'Healthy' in class_names:
+            subject_dicts_FT_train = [('Healthy', healthy_mu_FT_tr), ('DM', DM_mu_FT_tr)]
+            subject_dicts_FT_val   = [('Healthy', healthy_mu_FT_val), ('DM', DM_mu_FT_val)]
+        else:
+            subject_dicts_FT_train = [('FSHD', FSHD_mu_FT_tr), ('DM', DM_mu_FT_tr)]
+            subject_dicts_FT_val   = [('FSHD', FSHD_mu_FT_val), ('DM', DM_mu_FT_val)]
+
+        # ---------- (A) SVM in the fine-tuned μ space (your original pipeline) ----------
+        X_train, y_train = [], []
+        for label_str, subj_dict in subject_dicts_FT_train:
+            for sample in subj_dict.values():
+                X_train.append(sample[feature_key])
+                y_train.append(label_map[label_str])
+        X_train = np.array(X_train); y_train = np.array(y_train)
+
+        X_val, y_val = [], []
+        for label_str, subj_dict in subject_dicts_FT_val:
+            for sample in subj_dict.values():
+                X_val.append(sample[feature_key])
+                y_val.append(label_map[label_str])
+        X_val = np.array(X_val); y_val = np.array(y_val)
+
+        if len(np.unique(y_train)) < len(class_names):
+            print(f"Warning: missing class in training for fold {fold_idx + 1}; skipping SVM.")
+        else:
+            clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
+            clf.fit(X_train, y_train)
+            y_pred = clf.predict(X_val)
+            all_y_true.extend(y_val.tolist()); all_y_pred.extend(y_pred.tolist())
+
+            # Keep the rows (pid / fold / y_true / y_pred)
+            val_pid_list = []
+            for _, subj_dict in subject_dicts_FT_val:
+                for pid in subj_dict.keys():
+                    val_pid_list.append(pid)
+
+            fold_rows = []
+            for pid, yt, yp in zip(val_pid_list, y_val.tolist(), y_pred.tolist()):
+                fold_rows.append({"pid": pid, "fold": fold_idx + 1, "y_true": int(yt), "y_pred": int(yp)})
+            muFT_rows.extend(fold_rows)
+
+        # ---------- (B) DMU: compute distances for the held-out subjects in this fold ----------
+        # Build the Healthy TRAIN reference distribution for DMU (array of μ)
+        # NOTE: we only use the healthy cohort from the TRAIN fold.
+        if 'Healthy' in class_names:
+            train_healthy_dict = healthy_mu_FT_tr
+        else:
+            # If "Healthy" isn't part of this experiment, feel free to adapt (or skip).
+            train_healthy_dict = healthy_mu_FT_tr  # fallback if present; otherwise raise
+        if len(train_healthy_dict) == 0:
+            print(f"Warning: no healthy subjects in TRAIN for fold {fold_idx+1}; DMU unavailable this fold.")
+            continue
+
+        healthy_mus_train = []
+        for pid, sample in train_healthy_dict.items():
+            healthy_mus_train.append(sample[feature_key])
+        healthy_mus_train = np.array(healthy_mus_train)
+
+        # Compute DMU for held-out Healthies
+        if 'Healthy' in class_names:
+            for pid, sample in healthy_mu_FT_val.items():
+                mu_vec = sample[feature_key]
+                dist = uTraining.get_normalized_mahalanobis_distance(mu_vec, healthy_mus_train)
+                # Optional: pull a gait-speed estimate if you store it; else None
+                gs = sample.get("avg_gait_speed", None)
+                healthy_distance_avg[pid] = {"distance": float(dist), "avg_gait_speed": gs}
+
+        # Compute DMU for held-out DMs
+        for pid, sample in DM_mu_FT_val.items():
+            mu_vec = sample[feature_key]
+            dist = uTraining.get_normalized_mahalanobis_distance(mu_vec, healthy_mus_train)
+            gs = sample.get("avg_gait_speed", None)
+            DM_distance_avg[pid] = {"distance": float(dist), "avg_gait_speed": gs}
+
+    # Package your original outputs + new DMU dicts
+    df_muFT = pd.DataFrame(muFT_rows).sort_values(["fold", "pid"]).reset_index(drop=True)
+    if return_balanced_acc:
+        score = balanced_accuracy_score(all_y_true, all_y_pred) if len(all_y_true) else np.nan
+        return score, df_muFT, healthy_distance_avg, DM_distance_avg
+    else:
+        report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True) if len(all_y_true) else None
+        acc = report['accuracy'] if report else np.nan
+        f1_weighted = report['weighted avg']['f1-score'] if report else np.nan
+        return acc, f1_weighted, healthy_distance_avg, DM_distance_avg

@@ -168,6 +168,7 @@ train_loader_stroke, val_loader_stroke = makeDataset(stroke_datasets, analysis_a
 loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
 loader_DM = makeDataset_no_split(DM_dataset, analysis_angles)
 loader_parkinson = makeDataset_no_split(PD_dataset, analysis_angles)
+loader_stroke = makeDataset_no_split(stroke_datasets[0], analysis_angles)
 
 input_dim = numJoints * time_steps
 print()
@@ -430,10 +431,25 @@ plt.title("Distance of Healthy Subjects")
 plt.show()
 
 threshold2 = np.percentile(distances, 95)
-print(f"Threshold: {threshold2:.2f}")
+print(f"95th percentile DMU (unimpaired): {threshold2:.2f}")
 
 threshold1 = np.percentile(distances, 75)
+print(f"75th percentile DMU (unimpaired): {threshold1:.2f}")
 
+mean_threshold = np.mean(distances)
+print(f"Mean DMU (unimpaired training): {mean_threshold:.2f}")
+
+mean_gait_speed = np.mean(train_loader_healthy.dataset.metadata['gait_speed'])
+std_gait_speed = np.std(train_loader_healthy.dataset.metadata['gait_speed'])
+print(f"Mean Gait Speed (unimpaired training): {mean_gait_speed:.2f} ± {std_gait_speed:.2f} m/s")
+
+mean_gait_speed_stroke = np.mean(loader_stroke.dataset.metadata['gait_speed'])
+std_gait_speed_stroke = np.std(loader_stroke.dataset.metadata['gait_speed'])
+print(f"Mean Gait Speed (Stroke): {mean_gait_speed_stroke:.2f} ± {std_gait_speed_stroke:.2f} m/s")
+
+# 95th percentile of stroke speeds
+threshold_gait_speed_stroke = np.percentile(loader_stroke.dataset.metadata['gait_speed'], 95)
+print(f"95th percentile Gait Speed (Stroke): {threshold_gait_speed_stroke:.2f} m/s")
 
 # also make a histogram for the stroke mus
 plt.figure(figsize=(10, 6))
@@ -972,6 +988,14 @@ acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=labe
                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
+
+# acc_muFT, f1_muFT, healthy_distance_ft, DM_distance_ft = uNM.run_finetune_and_svm_on_mu_withDMU(subject_dicts, label_map=label_map, class_names=class_names,
+#                                                     dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
+#                                                     classifier=classifier_DM, device=device, numJoints=numJoints,
+#                                                     num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_DM_withDMU",
+#                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
+#                                                     feature_key="mu", delta=8, time_steps=time_steps,
+#                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
 
 
 sns.reset_defaults()
@@ -1782,14 +1806,16 @@ plt.savefig("DMU_mu_UPDRS_bar_graph.svg", format="svg", bbox_inches="tight")
 plt.show()
 
 
-# uNM.plot_DM_vs_metric_and_accuracies(
-#     healthy_dict=healthy_distance_avg,
-#     DM_dict=DM_distance_avg,
-#     path_to_metadata_csv=NM_file_path,
-#     acc_10mwt=acc_10mwt,
-#     acc_mu=acc_mu,
-#     acc_muFT=acc_muFT,
-#     acc_parker=acc_parker,
-# )
+uNM.plot_DM_vs_metric_and_accuracies(
+    healthy_dict=healthy_distance_avg,
+    # healthy_dict=healthy_distance_ft,
+    DM_dict=DM_distance_avg,
+    # DM_dict=DM_distance_ft,
+    path_to_metadata_csv=NM_file_path,
+    acc_10mwt=acc_10mwt,
+    acc_mu=acc_mu,
+    acc_muFT=acc_muFT,
+    acc_parker=acc_parker,
+)
 
 uPD.plot_updrs_bar_and_loso_regression(PD_mu_dict)
