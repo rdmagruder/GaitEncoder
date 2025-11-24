@@ -71,8 +71,16 @@ class CustomDataset(Dataset):
             # Ensure mask is 2D and extract first row
             if mask[i].ndim == 1:
                 mask_row = mask[i]
-            else:
+            elif mask[i].ndim == 2:
                 mask_row = mask[i][0,:]
+            else:
+                raise ValueError(f"Expected mask to be 1D or 2D, got {mask[i].ndim}D")
+            
+            # Validate mask size matches feature dimensions
+            expected_features = features[i].shape[2]
+            if len(mask_row) != expected_features:
+                raise ValueError(f"Mask size {len(mask_row)} doesn't match feature size {expected_features}")
+            
             repeated_mask = np.repeat(mask_row[None, :], num_strides, axis=0)
             self.mask.append(repeated_mask)
         self.mask = np.concatenate(self.mask, axis=0)
