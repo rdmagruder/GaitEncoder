@@ -39,6 +39,7 @@ import utilsTraining as uTraining
 
 import umap.umap_ as umap
 from sklearn.preprocessing import LabelEncoder
+from matplotlib.lines import Line2D
 
 
 # Constants
@@ -407,7 +408,7 @@ def cross_validate_vae_hyperparams(
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
     # Hyperparameter grid
-    alpha_list = [8]
+    alpha_list = [4]
     beta_list = [1]
     gamma_list = [0, 1]
     lr_list = [5e-5, 3e-5, 1e-5, 5e-6]
@@ -558,8 +559,8 @@ def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1)
         mu: numpy array of shape (n_samples, z_dim)
         labels: array-like of shape (n_samples,)
         title: plot title
+        legend: legend title
         filename: where to save the figure (e.g. 'umap_subject.png')
-        n_neighbors, min_dist: UMAP hyperparameters
     """
     # Encode labels to integers for coloring
     le = LabelEncoder()
@@ -570,27 +571,50 @@ def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1)
         n_neighbors=n_neighbors,
         min_dist=min_dist,
         n_components=2,
-        random_state=42
+        random_state=42,
     )
     embedding = reducer.fit_transform(mu)  # (n_samples, 2)
 
     plt.figure(figsize=(8, 5), constrained_layout=True)
-    # Use a discrete colormap; handles up to ~10 nicely
-    cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
-    sc = plt.scatter(embedding[:, 0], embedding[:, 1],
-                     c=y, cmap=cmap, alpha=0.6, s=10)
 
-    # Build manual legend with one entry per class
+    # Discrete colormap
+    cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
+
+    # Scatter: let matplotlib handle normalization
+    sc = plt.scatter(
+        embedding[:, 0],
+        embedding[:, 1],
+        c=y,
+        cmap=cmap,
+        alpha=0.6,
+        s=10,
+    )
+
+    # Get the *actual* colors used for each integer label from the scatter's colormap+norm
+    label_colors = [sc.cmap(sc.norm(i)) for i in range(len(classes))]
+
+    # Build legend with matching colors
     handles = []
-    for idx, cls in enumerate(classes):
+    for cls, col in zip(classes, label_colors):
         handles.append(
-            plt.Line2D([0], [0], marker='o', linestyle='',
-                       markerfacecolor=cmap(idx), markeredgecolor='none',
-                       label=str(cls), markersize=8)
+            Line2D(
+                [0], [0],
+                marker='o',
+                linestyle='',
+                markerfacecolor=col,
+                markeredgecolor='none',
+                label=str(cls),
+                markersize=8,
+            )
         )
 
-    plt.legend(handles=handles, title=legend, bbox_to_anchor=(1.05, 1),
-               loc='upper left', borderaxespad=0.)
+    plt.legend(
+        handles=handles,
+        title=legend,
+        bbox_to_anchor=(1.05, 1),
+        loc='upper left',
+        borderaxespad=0.0,
+    )
     plt.xlabel("UMAP-1")
     plt.ylabel("UMAP-2")
     plt.title(title)
