@@ -27,6 +27,8 @@ from collections import defaultdict
 from torch.utils.data import DataLoader, Dataset
 import random
 import copy
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
 import seaborn as sns
 
@@ -333,6 +335,59 @@ def load_pretrained_model(model_path, mean_path, std_path, input_dim, hidden_lay
 
     return model, mean, std
 
+def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5):
+    """
+    Unfreeze:
+        - last encoder block
+        - μ/logvar heads
+        - entire decoder (but lower LR)
+    Freeze:
+        - encoder first block
+    """
+
+    # 1) Freeze everything first
+    for p in model.parameters():
+        p.requires_grad = False
+
+    # ---- ENCODER ----
+    # encoder.layers = [Lin, LN, ReLU, Dropout,  Lin, LN, ReLU, Dropout]
+    # last 4 entries belong to the 256→128 block
+    enc_last_block = model.encoder.layers[-4:]
+
+    for layer in enc_last_block:
+        for p in layer.parameters():
+            p.requires_grad = True
+
+    for p in model.encoder.fc_mu.parameters():
+        p.requires_grad = True
+    for p in model.encoder.fc_log_var.parameters():
+        p.requires_grad = True
+
+    # ---- DECODER ----
+    # unfreeze decoder but with smaller LR later on
+    decoder_params = []
+    for p in model.decoder.parameters():
+        p.requires_grad = True
+        decoder_params.append(p)
+
+    # ---- PARAM GROUPS ----
+    enc_head_params = list(model.encoder.fc_mu.parameters()) + \
+                      list(model.encoder.fc_log_var.parameters()) + \
+                      [p for layer in enc_last_block for p in layer.parameters()]
+
+    param_groups = [
+        {'params': enc_head_params, 'lr': lr_main},      # adaptable part
+        {'params': decoder_params, 'lr': lr_decoder},    # gently update decoder
+    ]
+
+    # optional: gait speed head
+    for p in model.gait_speed_regressor.parameters():
+        p.requires_grad = True
+        param_groups.append({'params': [p], 'lr': lr_main})
+
+    optimizer = torch.optim.Adam(param_groups, weight_decay=1e-6)
+
+    return optimizer
 
 def finetune_model(model, train_loader, val_loader, num_epochs=100,
                    learning_rate=1e-4, alpha=4, beta=1, gamma=1,
@@ -350,26 +405,7 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
         save_path: Path to save fine-tuned model
         plot_loss (bool): If True, plot validation loss curve (final tuning only).
     """
-    freeze_module(model.encoder)
-    freeze_module(model.decoder)
-    freeze_module(model.gait_speed_regressor)
-
-    # 2) unfreeze only last encoder block + μ/logvar heads
-    last_block = model.encoder.layers[-4:]
-    for layer in last_block:
-        for p in layer.parameters():
-            p.requires_grad = True
-
-    for p in model.encoder.fc_mu.parameters():
-        p.requires_grad = True
-    for p in model.encoder.fc_log_var.parameters():
-        p.requires_grad = True
-
-
-    optimizer = torch.optim.Adam(
-        filter(lambda p: p.requires_grad, model.parameters()),
-        lr=learning_rate, weight_decay=1e-6
-    )
+    optimizer = set_finetune_params(model, lr_main=learning_rate, lr_decoder=learning_rate / 10)
     scale_cache = (alpha, beta, gamma, "MAE")
 
     print(f"\nFine-tuning model for {num_epochs} epochs...")
@@ -426,10 +462,10 @@ def cross_validate_vae_hyperparams(
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
     # Hyperparameter grid
-    alpha_list = [4]
+    alpha_list = [2]
     beta_list = [1]
-    gamma_list = [0, 1]
-    lr_list = [5e-5, 3e-5, 1e-5, 5e-6]
+    gamma_list = [0]
+    lr_list = [5e-4, 1e-4, 5e-5, 3e-5, 1e-5]
 
     n_strides = combined_features.shape[0]
     indices = np.arange(n_strides)
@@ -455,23 +491,10 @@ def cross_validate_vae_hyperparams(
                         set_seed(42)
 
                         # Fresh copy of the base (pretrained) model for each fold
-                        model = copy.deepcopy(base_model).to(device)
-                        model.load_state_dict(pretrained_state)
+                        model_copy = copy.deepcopy(base_model).to(device)
+                        model_copy.load_state_dict(pretrained_state)
 
-                        freeze_module(model.encoder)
-                        freeze_module(model.decoder)
-                        freeze_module(model.gait_speed_regressor)
-
-                        # 2) unfreeze only last encoder block + μ/logvar heads
-                        last_block = model.encoder.layers[-4:]  # last Linear + LN + ReLU + Dropout
-                        for layer in last_block:
-                            for p in layer.parameters():
-                                p.requires_grad = True
-
-                        for p in model.encoder.fc_mu.parameters():
-                            p.requires_grad = True
-                        for p in model.encoder.fc_log_var.parameters():
-                            p.requires_grad = True
+                        optimizer = set_finetune_params(model_copy, lr_main=lr, lr_decoder=lr / 10)
 
                         # Build train/val datasets for this fold
                         train_features = [combined_features[train_idx]]
@@ -494,17 +517,14 @@ def cross_validate_vae_hyperparams(
                             collate_fn=custom_collate_fn, pin_memory=True
                         )
 
-                        optimizer = torch.optim.Adam(
-                            filter(lambda p: p.requires_grad, model.parameters()),
-                            lr=lr, weight_decay=1e-6)
                         scale_cache = (alpha, beta, gamma, "MAE")
 
                         # Temporary path for this fold (overwritten each time)
                         tmp_path = "tmp_cv_vae.pth"
 
                         _, val_losses, _ = uTraining.train_vae_save_best(
-                            model, optimizer, train_loader, val_loader, device,
-                            model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
+                            model_copy, optimizer, train_loader, val_loader, device,
+                            model_copy.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
                             TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path
                         )
 
@@ -723,119 +743,70 @@ def compute_umap_diagnostics(model, combined_features, combined_metadata, model_
 
 def extract_mu_values(model, patient_data):
     """
-    Extract latent space (mu) values for each patient.
-
-    Args:
-        model: Trained VAE model
-        patient_data: Dictionary of patient data
-
-    Returns:
-        Dictionary mapping patient_id to (mu_values, kcf_values)
+    Return list of (mu, dampening, patient_id) at the stride level.
     """
     model.eval()
-    mu_dict = {}
+    mu_list = []
+    damp_list = []
+    pid_list = []
 
     for patient_id, data in patient_data.items():
         features = torch.tensor(data["features"], dtype=torch.float32).to(device)
-        metadata = data["metadata"]
-
-        # Check if 'KCF' column exists
-        if 'KCF' not in metadata.columns:
-            print(f"Warning: 'KCF' column not found in metadata for patient {patient_id}")
-            continue
+        damp_vals = data["metadata"]["prepost"].astype(float).values
 
         with torch.no_grad():
-            # Process in batches to avoid memory issues
             batch_size = 64
-            mu_list = []
             for i in range(0, len(features), batch_size):
-                batch = features[i:i+batch_size]
+                batch = features[i:i + batch_size].contiguous()
                 _, _, mu, _, _ = model(batch, use_reparam=False)
                 mu_list.append(mu.cpu().numpy())
 
-            all_mu = np.vstack(mu_list)
-            kcf_values = metadata['KCF'].values
+        damp_list.append(damp_vals)
+        pid_list.extend([patient_id] * len(damp_vals))
 
-            # Average mu and KCF per patient
-            avg_mu = np.mean(all_mu, axis=0)
-            avg_kcf = np.mean(kcf_values)
+    mu_all = np.vstack(mu_list)
+    damp_all = np.concatenate(damp_list)
 
-            mu_dict[patient_id] = (avg_mu, avg_kcf)
-
-    return mu_dict
+    return mu_all, damp_all, np.array(pid_list)
 
 
-def loso_regression(mu_dict, title="LOSO: Regression μ → KCF"):
-    """
-    Perform Leave-One-Subject-Out (LOSO) cross-validation for KCF regression.
+def loso_regression(mu, damp, pids, title="LOSO dampening prediction"):
+    unique_pids = np.unique(pids)
+    y_true, y_pred = [], []
 
-    Args:
-        mu_dict: Dictionary mapping patient_id to (mu, kcf)
-        title: Title for the plot
+    for test_pid in unique_pids:
+        train_mask = pids != test_pid
+        test_mask  = pids == test_pid
 
-    Returns:
-        r2_score, pearson_r, pearson_p
-    """
-    set_seed(42)
+        X_train, y_train = mu[train_mask], damp[train_mask]
+        X_test,  y_test  = mu[test_mask],  damp[test_mask]
 
-    # Extract data
-    patient_ids = list(mu_dict.keys())
-    mu_values = np.array([mu_dict[pid][0] for pid in patient_ids])
-    kcf_values = np.array([mu_dict[pid][1] for pid in patient_ids])
+        reg = LinearRegression()
+        reg.fit(X_train, y_train)
+        preds = reg.predict(X_test)
 
-    y_true_all = []
-    y_pred_all = []
+        y_true.extend(y_test)
+        y_pred.extend(preds)
 
-    print(f"\nPerforming LOSO regression with {len(patient_ids)} subjects...")
+    y_true = np.array(y_true)
+    y_pred = np.array(y_pred)
 
-    # Leave-one-subject-out
-    for i, test_id in enumerate(patient_ids):
-        # Create train/test split
-        train_mask = np.ones(len(patient_ids), dtype=bool)
-        train_mask[i] = False
+    r2 = r2_score(y_true, y_pred)
+    r, p = pearsonr(y_true, y_pred)
 
-        X_train = mu_values[train_mask]
-        y_train = kcf_values[train_mask]
-        X_test = mu_values[~train_mask]
-        y_test = kcf_values[~train_mask]
+    print("R2:", r2)
+    print("Pearson r:", r)
+    print("p:", p)
 
-        # Train linear regressor
-        regressor = LinearRegression()
-        regressor.fit(X_train, y_train)
-
-        # Predict
-        y_pred = regressor.predict(X_test)
-
-        y_true_all.extend(y_test)
-        y_pred_all.extend(y_pred)
-
-        print(f"  Subject {i+1}/{len(patient_ids)} ({test_id}): True KCF = {y_test[0]:.3f}, Pred KCF = {y_pred[0]:.3f}")
-
-    # Calculate metrics
-    y_true_all = np.array(y_true_all)
-    y_pred_all = np.array(y_pred_all)
-
-    r2 = r2_score(y_true_all, y_pred_all)
-    r, p = pearsonr(y_true_all, y_pred_all)
-
-    print(f"\n{title}")
-    print(f"  R² Score: {r2:.4f}")
-    print(f"  Pearson r: {r:.4f}, p-value: {p:.4f}")
-
-    # Plot results
-    plt.figure(figsize=(8, 6))
-    sns.regplot(
-        x=y_true_all, y=y_pred_all, scatter_kws={"s": 50},
-        line_kws={"color": "green"}
-    )
-    plt.xlabel("True KCF")
-    plt.ylabel("Predicted KCF")
-    plt.title(f"{title}\nR² = {r2:.4f}, r = {r:.4f}, p = {p:.4f}")
-    plt.tight_layout()
-    plt.savefig("loso_kcf_regression.png", dpi=150, bbox_inches="tight")
-    print(f"\nPlot saved to loso_kcf_regression.png")
+    sns.regplot(x=y_true, y=y_pred)
+    plt.xlabel("True Dampening Level (1–5)")
+    plt.ylabel("Predicted Dampening")
+    plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
+    plt.savefig("loso_dampening_regression.png")
+    plt.close()
 
     return r2, r, p
+
 
 
 # ============================================================================
@@ -968,13 +939,13 @@ def main(args):
 
     # Step 5: LOSO regression for KCF prediction
     print("\n[6/6] Performing LOSO regression for KCF prediction...")
-    mu_dict = extract_mu_values(model, patient_data)
+    mu_dict, damp_dict, pid_dict = extract_mu_values(model, patient_data)
 
     if len(mu_dict) < 2:
         print("  ERROR: Need at least 2 subjects with KCF labels for LOSO regression")
         return
 
-    r2, r, p = loso_regression(mu_dict, title="LOSO: Regression μ → KCF")
+    r2, r, p = loso_regression(mu_dict, damp_dict, pid_dict, title="LOSO Dampening Level Prediction")
 
     print("\n" + "=" * 80)
     print("Fine-tuning Complete!")
