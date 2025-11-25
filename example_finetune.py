@@ -350,8 +350,26 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
         save_path: Path to save fine-tuned model
         plot_loss (bool): If True, plot validation loss curve (final tuning only).
     """
+    freeze_module(model.encoder)
+    freeze_module(model.decoder)
+    freeze_module(model.gait_speed_regressor)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-6)
+    # 2) unfreeze only last encoder block + μ/logvar heads
+    last_block = model.encoder.layers[-4:]
+    for layer in last_block:
+        for p in layer.parameters():
+            p.requires_grad = True
+
+    for p in model.encoder.fc_mu.parameters():
+        p.requires_grad = True
+    for p in model.encoder.fc_log_var.parameters():
+        p.requires_grad = True
+
+
+    optimizer = torch.optim.Adam(
+        filter(lambda p: p.requires_grad, model.parameters()),
+        lr=learning_rate, weight_decay=1e-6
+    )
     scale_cache = (alpha, beta, gamma, "MAE")
 
     print(f"\nFine-tuning model for {num_epochs} epochs...")
@@ -440,6 +458,21 @@ def cross_validate_vae_hyperparams(
                         model = copy.deepcopy(base_model).to(device)
                         model.load_state_dict(pretrained_state)
 
+                        freeze_module(model.encoder)
+                        freeze_module(model.decoder)
+                        freeze_module(model.gait_speed_regressor)
+
+                        # 2) unfreeze only last encoder block + μ/logvar heads
+                        last_block = model.encoder.layers[-4:]  # last Linear + LN + ReLU + Dropout
+                        for layer in last_block:
+                            for p in layer.parameters():
+                                p.requires_grad = True
+
+                        for p in model.encoder.fc_mu.parameters():
+                            p.requires_grad = True
+                        for p in model.encoder.fc_log_var.parameters():
+                            p.requires_grad = True
+
                         # Build train/val datasets for this fold
                         train_features = [combined_features[train_idx]]
                         train_metadata = combined_metadata.iloc[train_idx]
@@ -461,7 +494,9 @@ def cross_validate_vae_hyperparams(
                             collate_fn=custom_collate_fn, pin_memory=True
                         )
 
-                        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
+                        optimizer = torch.optim.Adam(
+                            filter(lambda p: p.requires_grad, model.parameters()),
+                            lr=lr, weight_decay=1e-6)
                         scale_cache = (alpha, beta, gamma, "MAE")
 
                         # Temporary path for this fold (overwritten each time)
@@ -497,6 +532,10 @@ def cross_validate_vae_hyperparams(
     print(f"  mean best val loss = {best_cv_loss:.6f}")
 
     return best_config
+
+def freeze_module(m):
+    for p in m.parameters():
+        p.requires_grad = False
 
 def compute_reconstruction_mae(model, combined_features, joint_names, batch_size=64):
     """
@@ -831,7 +870,7 @@ def main(args):
     z_dims = 16
 
     # Step 1: Load pre-trained model and normalization parameters
-    print("\n[1/5] Loading pre-trained model...")
+    print("\n[1/6] Loading pre-trained model...")
     model_path = os.path.join("Final_model_VAE", "vae_model_mu16.pth")
     mean_path = os.path.join("Final_model_VAE", "mean_v01.npy")
     std_path = os.path.join("Final_model_VAE", "std_v01.npy")
@@ -843,7 +882,7 @@ def main(args):
     print(f"  Model loaded successfully from {model_path}")
 
     # Step 2: Load data from folder
-    print(f"\n[2/5] Loading data from {args.data_folder}...")
+    print(f"\n[2/6] Loading data from {args.data_folder}...")
     patient_data = load_dataset_from_folder(args.data_folder, joint_names)
     print(f"  Loaded {len(patient_data)} subjects")
     for pid, data in patient_data.items():
@@ -858,7 +897,7 @@ def main(args):
     compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="pretrained")
 
     # Step 3: Hyperparameter CV for VAE fine-tuning
-    print("\n[3/5] Running 5-fold CV for VAE fine-tuning hyperparameters...")
+    print("\n[3/6] Running 5-fold CV for VAE fine-tuning hyperparameters...")
     if args.skip_finetuning:
         print("  Skipping fine-tuning and CV (--skip_finetuning flag set)")
         # fallback defaults if skipping CV
@@ -880,7 +919,7 @@ def main(args):
         )
 
     # Step 4: Fine-tune final model with best hyperparameters on 100% of strides
-    print("\n[4/5] Fine-tuning final model on ALL strides with best hyperparameters...")
+    print("\n[4/6] Fine-tuning final model on ALL strides with best hyperparameters...")
     if args.skip_finetuning:
         print("  Skipping final fine-tuning (--skip_finetuning flag set)")
     else:
@@ -900,6 +939,8 @@ def main(args):
             collate_fn=custom_collate_fn,
             pin_memory=True
         )
+
+        model.load_state_dict(pretrained_state)
 
         set_seed(42)
         model = finetune_model(
