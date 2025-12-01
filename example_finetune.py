@@ -335,7 +335,7 @@ def load_pretrained_model(model_path, mean_path, std_path, input_dim, hidden_lay
 
     return model, mean, std
 
-def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5):
+def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True):
     """
     Unfreeze:
         - last encoder block
@@ -376,17 +376,16 @@ def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5):
                       [p for layer in enc_last_block for p in layer.parameters()]
 
     param_groups = [
-        {'params': enc_head_params, 'lr': lr_main},      # adaptable part
-        {'params': decoder_params, 'lr': lr_decoder},    # gently update decoder
+        {'params': enc_head_params, 'lr': lr_main},
+        {'params': decoder_params, 'lr': lr_decoder},
     ]
 
-    # optional: gait speed head
-    for p in model.gait_speed_regressor.parameters():
-        p.requires_grad = True
-        param_groups.append({'params': [p], 'lr': lr_main})
+    if use_reg_head:
+        for p in model.gait_speed_regressor.parameters():
+            p.requires_grad = True
+        param_groups.append({'params': model.gait_speed_regressor.parameters(), 'lr': lr_main})
 
     optimizer = torch.optim.Adam(param_groups, weight_decay=1e-6)
-
     return optimizer
 
 def finetune_model(model, train_loader, val_loader, num_epochs=100,
@@ -412,7 +411,8 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
     train_losses, val_losses, loss_dict = uTraining.train_vae_save_best(
         model, optimizer, train_loader, val_loader, device,
         model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
-        TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path
+        TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path,
+        label_key='prepost'
     )
 
     # Only plot if explicitly requested (avoids clutter during CV)
@@ -462,9 +462,9 @@ def cross_validate_vae_hyperparams(
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
     # Hyperparameter grid
-    alpha_list = [2]
+    alpha_list = [1]
     beta_list = [1]
-    gamma_list = [0]
+    gamma_list = [1]
     lr_list = [5e-4, 1e-4, 5e-5, 3e-5, 1e-5]
 
     n_strides = combined_features.shape[0]
@@ -525,7 +525,8 @@ def cross_validate_vae_hyperparams(
                         _, val_losses, _ = uTraining.train_vae_save_best(
                             model_copy, optimizer, train_loader, val_loader, device,
                             model_copy.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
-                            TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path
+                            TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path,
+                            label_key='prepost'
                         )
 
                         best_val = float(np.min(val_losses))
@@ -867,71 +868,89 @@ def main(args):
     compute_reconstruction_mae(model, combined_features, joint_names)
     compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="pretrained")
 
+    # Step 3: training or loading a fine-tuned model
+    loaded_finetuned_from_disk = False
+    if args.use_saved_finetuned:
+        print(f"\n[3/6] Loading existing fine-tuned model from {args.save_path}...")
+        try:
+            state = torch.load(args.save_path, map_location=device, weights_only=True)
+        except TypeError:
+            state = torch.load(args.save_path, map_location=device)
+        model.load_state_dict(state)
+        loaded_finetuned_from_disk = True
+        print("  Loaded fine-tuned weights. Skipping CV and fine-tuning.")
+
     # Step 3: Hyperparameter CV for VAE fine-tuning
-    print("\n[3/6] Running 5-fold CV for VAE fine-tuning hyperparameters...")
-    if args.skip_finetuning:
-        print("  Skipping fine-tuning and CV (--skip_finetuning flag set)")
-        # fallback defaults if skipping CV
-        best_config = {
-            "alpha": 8,
-            "beta": 1,
-            "gamma": 1,
-            "lr": args.learning_rate
-        }
+    if not loaded_finetuned_from_disk:
+        print("\n[3/6] Running 5-fold CV for VAE fine-tuning hyperparameters...")
+        if args.skip_finetuning:
+            print("  Skipping fine-tuning and CV (--skip_finetuning flag set)")
+            # fallback defaults if skipping CV; mainly unused when skipping
+            best_config = {
+                "alpha": 8,
+                "beta": 1,
+                "gamma": 1,
+                "lr": args.learning_rate,
+            }
+        else:
+            best_config = cross_validate_vae_hyperparams(
+                base_model=model,
+                pretrained_state=pretrained_state,
+                combined_features=combined_features,
+                combined_metadata=combined_metadata,
+                combined_masks=combined_masks,
+                num_epochs=args.num_epochs,
+                batch_size=64,
+            )
+
+        # Step 4: Fine-tune final model (only if not skipped)
+        print("\n[4/6] Fine-tuning final model on ALL strides with best hyperparameters...")
+        if args.skip_finetuning:
+            print("  Skipping final fine-tuning (--skip_finetuning flag set)")
+        else:
+            # Build a dataset / dataloader over ALL strides
+            all_features_list = [combined_features]
+            all_metadata_df = combined_metadata
+            all_masks_list = [combined_masks]
+
+            full_dataset = CustomDataset(all_features_list, all_metadata_df, all_masks_list)
+
+            # We use the same loader for train and val here; val is only used for
+            # early stopping inside train_vae_save_best, not for downstream metrics.
+            full_loader = DataLoader(
+                full_dataset,
+                batch_size=64,
+                shuffle=True,
+                collate_fn=custom_collate_fn,
+                pin_memory=True,
+            )
+
+            # reset to pretrained before fine-tuning
+            model.load_state_dict(pretrained_state)
+
+            set_seed(42)
+            model = finetune_model(
+                model,
+                train_loader=full_loader,
+                val_loader=full_loader,  # same data; we're just selecting best epoch
+                num_epochs=args.num_epochs,
+                learning_rate=best_config["lr"],
+                alpha=best_config["alpha"],
+                beta=best_config["beta"],
+                gamma=best_config["gamma"],
+                save_path=args.save_path,
+                plot_loss=True,
+            )
     else:
-        best_config = cross_validate_vae_hyperparams(
-            base_model=model,
-            pretrained_state=pretrained_state,
-            combined_features=combined_features,
-            combined_metadata=combined_metadata,
-            combined_masks=combined_masks,
-            num_epochs=args.num_epochs,
-            batch_size=64
-        )
-
-    # Step 4: Fine-tune final model with best hyperparameters on 100% of strides
-    print("\n[4/6] Fine-tuning final model on ALL strides with best hyperparameters...")
-    if args.skip_finetuning:
-        print("  Skipping final fine-tuning (--skip_finetuning flag set)")
-    else:
-        # Build a dataset / dataloader over ALL strides
-        all_features_list = [combined_features]
-        all_metadata_df = combined_metadata
-        all_masks_list = [combined_masks]
-
-        full_dataset = CustomDataset(all_features_list, all_metadata_df, all_masks_list)
-
-        # We use the same loader for train and val here; val is only used for
-        # early stopping inside train_vae_save_best, not for downstream metrics.
-        full_loader = DataLoader(
-            full_dataset,
-            batch_size=64,
-            shuffle=True,
-            collate_fn=custom_collate_fn,
-            pin_memory=True
-        )
-
-        model.load_state_dict(pretrained_state)
-
-        set_seed(42)
-        model = finetune_model(
-            model,
-            train_loader=full_loader,
-            val_loader=full_loader,   # same data; we're just selecting best epoch
-            num_epochs=args.num_epochs,
-            learning_rate=best_config["lr"],
-            alpha=best_config["alpha"],
-            beta=best_config["beta"],
-            gamma=best_config["gamma"],
-            save_path=args.save_path,
-            plot_loss=True
-        )
-
-
+        # when using a saved fine-tuned model we conceptually "skip" steps 3 & 4
+        print("\n[4/6] Using loaded fine-tuned model; fine-tuning step skipped.")
 
     print("\n[5/6] Evaluating reconstruction error and UMAP diagnostics...")
-    compute_reconstruction_mae(model, combined_features, joint_names)
-    compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="finetuned")
+    if (not args.skip_finetuning) or loaded_finetuned_from_disk:
+        compute_reconstruction_mae(model, combined_features, joint_names)
+        compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="finetuned")
+    else:
+        print("  No fine-tuned model in use (pretrained only); skipping 'finetuned' diagnostics.")
 
     if args.skip_loso:
         print("\n[6/6] Skipping LOSO regression (--skip_loso flag set). Exiting.")
@@ -994,6 +1013,11 @@ if __name__ == "__main__":
         "--skip_loso",
         action="store_true",
         help="Skip LOSO regression and only run VAE fine-tuning + diagnostics"
+    )
+    parser.add_argument(
+        "--use_saved_finetuned",
+        action="store_true",
+        help="Load an existing fine-tuned model from --save_path and skip CV/fine-tuning",
     )
 
     args = parser.parse_args()

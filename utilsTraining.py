@@ -53,7 +53,7 @@ def train_vae(vae, optimizer, train_loader, val_loader, device, numJoints, time_
     return train_losses, val_losses
 
 # Define function to train a model, saving the best performer
-def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path):
+def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, label_key = 'gait_speed'):
     best_val_loss = np.inf
     epoch_saved = 0
     best_model = None
@@ -65,7 +65,7 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
         train_loss = 0
         for batch in train_loader:
             data_train, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
-            actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
+            actual_gs = torch.tensor([m[label_key] for m in metadata], dtype=torch.float32).to(device)
             optimizer.zero_grad()
             x_recon, z, mu, log_var, pred_gait_speed = vae(data_train)
             loss, _ = uModels.loss_function(x_recon, data_train, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
@@ -83,7 +83,7 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
         with torch.no_grad():
             for batch in val_loader:
                 data_val, metadata_val, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
-                actual_gs_val = torch.tensor([m['gait_speed'] for m in metadata_val], dtype=torch.float32).to(device)
+                actual_gs_val = torch.tensor([m[label_key] for m in metadata_val], dtype=torch.float32).to(device)
                 x_recon, z, mu, log_var, pred_gait_speed = vae(data_val, use_reparam=False)
                 loss, loss_cache_val = uModels.loss_function(x_recon, data_val, mu, log_var, pred_gait_speed, actual_gs_val, mask, scale_cache)
                 val_loss += loss.item()
