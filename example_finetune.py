@@ -462,9 +462,9 @@ def cross_validate_vae_hyperparams(
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
     # Hyperparameter grid
-    alpha_list = [1]
+    alpha_list = [4]
     beta_list = [1]
-    gamma_list = [1]
+    gamma_list = [.1]
     lr_list = [5e-4, 1e-4, 5e-5, 3e-5, 1e-5]
 
     n_strides = combined_features.shape[0]
@@ -753,7 +753,7 @@ def extract_mu_values(model, patient_data):
 
     for patient_id, data in patient_data.items():
         features = torch.tensor(data["features"], dtype=torch.float32).to(device)
-        damp_vals = data["metadata"]["prepost"].astype(float).values
+        damp_vals = data["metadata"]["prepost"].astype(float).values #'peak_sound_knee_contact_force'
 
         with torch.no_grad():
             batch_size = 64
@@ -771,7 +771,7 @@ def extract_mu_values(model, patient_data):
     return mu_all, damp_all, np.array(pid_list)
 
 
-def loso_regression(mu, damp, pids, title="LOSO dampening prediction"):
+def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
     unique_pids = np.unique(pids)
     y_true, y_pred = [], []
 
@@ -807,6 +807,100 @@ def loso_regression(mu, damp, pids, title="LOSO dampening prediction"):
     plt.close()
 
     return r2, r, p
+
+
+def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact_force"):
+    """
+    Build stride-level feature matrix X (flattened kinematics) and KCF targets y.
+
+    Args:
+        patient_data: dict of {patient_id: {"features": (n_strides, T, F),
+                                            "metadata": DataFrame}}
+        target_col: column in metadata with the KCF value per stride.
+
+    Returns:
+        X_all: (N_strides, T*F) numpy array of flattened kinematics
+        y_all: (N_strides,) numpy array of KCF values
+        pid_all: (N_strides,) numpy array of patient IDs
+    """
+    X_list = []
+    y_list = []
+    pid_list = []
+
+    for patient_id, data in patient_data.items():
+        feats = data["features"]  # (n_strides, T, F)
+        meta = data["metadata"]
+
+        n_strides, T, F = feats.shape
+        # Flatten time × features
+        X = feats.reshape(n_strides, -1)
+
+        if target_col not in meta.columns:
+            raise KeyError(f"Column '{target_col}' not found in metadata for patient {patient_id}")
+
+        y = meta[target_col].astype(float).values
+        if len(y) != n_strides:
+            raise ValueError(
+                f"Metadata length ({len(y)}) does not match number of strides "
+                f"({n_strides}) for patient {patient_id}"
+            )
+
+        X_list.append(X)
+        y_list.append(y)
+        pid_list.extend([patient_id] * n_strides)
+
+    X_all = np.vstack(X_list)
+    y_all = np.concatenate(y_list)
+    pid_all = np.array(pid_list)
+
+    return X_all, y_all, pid_all
+
+
+def loso_regression_kinematics_baseline(X, y, pids,
+                                        title="Baseline LOSO: kinematics → KCF",
+                                        fig_name="loso_kcf_baseline.png",
+                                        xlabel="True KCF (peak_sound_knee_contact_force)",
+                                        ylabel="Predicted KCF"):
+    """
+    LOSO baseline regression from flattened kinematics (X) directly to KCF (y).
+    """
+    unique_pids = np.unique(pids)
+    y_true, y_pred = [], []
+
+    for test_pid in unique_pids:
+        train_mask = pids != test_pid
+        test_mask = pids == test_pid
+
+        X_train, y_train = X[train_mask], y[train_mask]
+        X_test, y_test = X[test_mask], y[test_mask]
+
+        reg = LinearRegression()
+        reg.fit(X_train, y_train)
+        preds = reg.predict(X_test)
+
+        y_true.extend(y_test)
+        y_pred.extend(preds)
+
+    y_true = np.array(y_true)
+    y_pred = np.array(y_pred)
+
+    r2 = r2_score(y_true, y_pred)
+    r, p = pearsonr(y_true, y_pred)
+
+    print("\n[Baseline kinematics → KCF]")
+    print("  R2:", r2)
+    print("  Pearson r:", r)
+    print("  p:", p)
+
+    sns.regplot(x=y_true, y=y_pred)
+    plt.xlabel(xlabel)
+    plt.ylabel(ylabel)
+    plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
+    plt.savefig(fig_name)
+    plt.close()
+
+    return r2, r, p
+
 
 
 
@@ -957,21 +1051,39 @@ def main(args):
         return
 
     # Step 5: LOSO regression for KCF prediction
-    print("\n[6/6] Performing LOSO regression for KCF prediction...")
+    print("\n[6/6] Performing LOSO regression for KCF prediction from latent μ...")
     mu_dict, damp_dict, pid_dict = extract_mu_values(model, patient_data)
 
     if len(mu_dict) < 2:
         print("  ERROR: Need at least 2 subjects with KCF labels for LOSO regression")
         return
 
-    r2, r, p = loso_regression(mu_dict, damp_dict, pid_dict, title="LOSO Dampening Level Prediction")
+    r2_latent, r_latent, p_latent = loso_regression(
+        mu_dict,
+        damp_dict,
+        pid_dict,
+        title="LOSO KCF prediction from latent μ"
+    )
+
+    # NEW: baseline LOSO from raw kinematics → KCF
+    X_kin, y_kcf, pid_kcf = extract_kinematics_and_kcf(
+        patient_data,
+        target_col="peak_sound_knee_contact_force"
+    )
+    r2_base, r_base, p_base = loso_regression_kinematics_baseline(
+        X_kin,
+        y_kcf,
+        pid_kcf,
+        title="Baseline LOSO: kinematics → KCF",
+        fig_name="loso_kcf_baseline.png",
+    )
 
     print("\n" + "=" * 80)
     print("Fine-tuning Complete!")
     print("=" * 80)
-    print(f"Final Results:")
-    print(f"  R² Score: {r2:.4f}")
-    print(f"  Pearson r: {r:.4f}, p-value: {p:.4f}")
+    print("Final Results (latent μ vs baseline kinematics):")
+    print(f"  Latent μ   : R² = {r2_latent:.4f}, r = {r_latent:.4f}, p = {p_latent:.4g}")
+    print(f"  Kinematics : R² = {r2_base:.4f}, r = {r_base:.4f}, p = {p_base:.4g}")
     print("=" * 80)
 
 
