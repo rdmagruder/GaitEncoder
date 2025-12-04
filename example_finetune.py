@@ -412,7 +412,7 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
         model, optimizer, train_loader, val_loader, device,
         model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
         TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path,
-        label_key='prepost'
+        label_key='peak_sound_knee_contact_force'
     )
 
     # Only plot if explicitly requested (avoids clutter during CV)
@@ -462,10 +462,10 @@ def cross_validate_vae_hyperparams(
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
     # Hyperparameter grid
-    alpha_list = [4]
+    alpha_list = [6]
     beta_list = [1]
-    gamma_list = [.1]
-    lr_list = [5e-4, 1e-4, 5e-5, 3e-5, 1e-5]
+    gamma_list = [1]
+    lr_list = [5e-4]
 
     n_strides = combined_features.shape[0]
     indices = np.arange(n_strides)
@@ -526,7 +526,7 @@ def cross_validate_vae_hyperparams(
                             model_copy, optimizer, train_loader, val_loader, device,
                             model_copy.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
                             TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path,
-                            label_key='prepost'
+                            label_key='peak_sound_knee_contact_force'
                         )
 
                         best_val = float(np.min(val_losses))
@@ -753,7 +753,7 @@ def extract_mu_values(model, patient_data):
 
     for patient_id, data in patient_data.items():
         features = torch.tensor(data["features"], dtype=torch.float32).to(device)
-        damp_vals = data["metadata"]["prepost"].astype(float).values #'peak_sound_knee_contact_force'
+        damp_vals = data["metadata"]["peak_sound_knee_contact_force"].astype(float).values #'peak_sound_knee_contact_force'
 
         with torch.no_grad():
             batch_size = 64
@@ -773,8 +773,9 @@ def extract_mu_values(model, patient_data):
 
 def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
     unique_pids = np.unique(pids)
-    y_true, y_pred = [], []
+    y_true, y_pred, pid_all = [], [], []
 
+    # --- LOSO loop ---
     for test_pid in unique_pids:
         train_mask = pids != test_pid
         test_mask  = pids == test_pid
@@ -788,10 +789,13 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
 
         y_true.extend(y_test)
         y_pred.extend(preds)
+        pid_all.extend([test_pid] * len(preds))
 
     y_true = np.array(y_true)
     y_pred = np.array(y_pred)
+    pid_all = np.array(pid_all)
 
+    # --- Metrics ---
     r2 = r2_score(y_true, y_pred)
     r, p = pearsonr(y_true, y_pred)
 
@@ -799,14 +803,71 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
     print("Pearson r:", r)
     print("p:", p)
 
-    sns.regplot(x=y_true, y=y_pred)
-    plt.xlabel("True Dampening Level (1–5)")
-    plt.ylabel("Predicted Dampening")
+    # --- Coloring by subject ---
+    le = LabelEncoder()
+    pid_encoded = le.fit_transform(pid_all)
+    classes = le.classes_
+
+    cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
+
+    plt.figure(figsize=(6, 5))
+
+    # ======== Regression line + CI via seaborn (no points) =========
+    sns.regplot(
+        x=y_true,
+        y=y_pred,
+        scatter=False,       # only line + CI
+        ci=95,
+        color="black",
+        line_kws={"linewidth": 2},
+    )
+
+    # ======== Overlay subject-colored scatter =========
+    sc = plt.scatter(
+        y_true,
+        y_pred,
+        c=pid_encoded,
+        cmap=cmap,
+        alpha=0.6,
+        s=20,
+        edgecolor='none'
+    )
+
+    # ======== Legend for subject IDs =========
+    norm = sc.norm
+    label_colors = [cmap(norm(i)) for i in range(len(classes))]
+
+    handles = []
+    for cls, col in zip(classes, label_colors):
+        handles.append(
+            Line2D(
+                [0], [0],
+                marker='o',
+                linestyle='',
+                markerfacecolor=col,
+                markeredgecolor='none',
+                label=str(cls),
+                markersize=8,
+            )
+        )
+
+    plt.legend(
+        handles=handles,
+        title="Subject ID",
+        bbox_to_anchor=(1.05, 1),
+        loc='upper left'
+    )
+
+    plt.xlabel("True KCF")
+    plt.ylabel("Predicted KCF")
     plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
-    plt.savefig("loso_dampening_regression.png")
+
+    plt.tight_layout()
+    plt.savefig("loso_kcf_regression.png", dpi=150)
     plt.close()
 
     return r2, r, p
+
 
 
 def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact_force"):
@@ -856,23 +917,30 @@ def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact
     return X_all, y_all, pid_all
 
 
-def loso_regression_kinematics_baseline(X, y, pids,
-                                        title="Baseline LOSO: kinematics → KCF",
-                                        fig_name="loso_kcf_baseline.png",
-                                        xlabel="True KCF (peak_sound_knee_contact_force)",
-                                        ylabel="Predicted KCF"):
+def loso_regression_kinematics_baseline(
+    X, y, pids,
+    title="Baseline LOSO: kinematics → KCF",
+    fig_name="loso_kcf_baseline.png",
+    xlabel="True KCF",
+    ylabel="Predicted KCF"
+):
     """
-    LOSO baseline regression from flattened kinematics (X) directly to KCF (y).
+    LOSO baseline regression from flattened kinematics (X) directly to KCF (y),
+    with:
+      • points colored by subject ID
+      • alpha transparency
+      • black regression line WITH gray CI band (via seaborn)
     """
     unique_pids = np.unique(pids)
-    y_true, y_pred = [], []
+    y_true, y_pred, pid_all = [], [], []
 
+    # LOSO loop
     for test_pid in unique_pids:
         train_mask = pids != test_pid
-        test_mask = pids == test_pid
+        test_mask  = pids == test_pid
 
         X_train, y_train = X[train_mask], y[train_mask]
-        X_test, y_test = X[test_mask], y[test_mask]
+        X_test,  y_test  = X[test_mask],  y[test_mask]
 
         reg = LinearRegression()
         reg.fit(X_train, y_train)
@@ -880,10 +948,14 @@ def loso_regression_kinematics_baseline(X, y, pids,
 
         y_true.extend(y_test)
         y_pred.extend(preds)
+        pid_all.extend([test_pid] * len(preds))
 
+    # Convert
     y_true = np.array(y_true)
     y_pred = np.array(y_pred)
+    pid_all = np.array(pid_all)
 
+    # Metrics
     r2 = r2_score(y_true, y_pred)
     r, p = pearsonr(y_true, y_pred)
 
@@ -892,14 +964,72 @@ def loso_regression_kinematics_baseline(X, y, pids,
     print("  Pearson r:", r)
     print("  p:", p)
 
-    sns.regplot(x=y_true, y=y_pred)
+    # ======== Color scheme setup (same as latent plot) ===========
+    le = LabelEncoder()
+    pid_encoded = le.fit_transform(pid_all)
+    classes = le.classes_
+
+    cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
+
+    plt.figure(figsize=(6, 5))
+
+    # ======== Draw regression line + CI with seaborn ===========
+    # We pass blank markers (transparent) so no seaborn dots appear.
+    sns.regplot(
+        x=y_true,
+        y=y_pred,
+        scatter=False,        # no points, only the line + CI
+        ci=95,
+        color="black",        # regression line color
+        line_kws={"linewidth": 2},
+    )
+
+    # ======== Overlay our subject-colored scatter ===========
+    sc = plt.scatter(
+        y_true,
+        y_pred,
+        c=pid_encoded,
+        cmap=cmap,
+        alpha=0.6,
+        s=20,
+        edgecolor='none'
+    )
+
+    # ======== Build subject legend ===========
+    norm = sc.norm
+    label_colors = [cmap(norm(i)) for i in range(len(classes))]
+
+    handles = [
+        Line2D(
+            [0], [0],
+            marker='o',
+            linestyle='',
+            markerfacecolor=col,
+            markeredgecolor='none',
+            label=str(cls),
+            markersize=8,
+        )
+        for cls, col in zip(classes, label_colors)
+    ]
+
+    plt.legend(
+        handles=handles,
+        title="Subject ID",
+        bbox_to_anchor=(1.05, 1),
+        loc='upper left'
+    )
+
+    # Labels & title
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
     plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
-    plt.savefig(fig_name)
+
+    plt.tight_layout()
+    plt.savefig(fig_name, dpi=150)
     plt.close()
 
     return r2, r, p
+
 
 
 
