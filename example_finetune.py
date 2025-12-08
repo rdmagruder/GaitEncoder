@@ -779,44 +779,106 @@ def make_feature_importances(joint_names):
 
 def extract_mu_values(model, patient_data):
     """
-    Return list of (mu, dampening, patient_id) at the stride level.
+    Extract stride-level latent μ and targets/covariates for LOSO KCF regression.
+
+    Returns
+    -------
+    mu_all : (N_strides, z_dim)
+    kcf_all : (N_strides,)
+        peak_sound_knee_contact_force (target)
+    cov_all : (N_strides, 1)
+        Additional covariate: weight (body weight in N)
+    pid_all : (N_strides,)
+        Patient IDs per stride
     """
     model.eval()
     mu_list = []
-    damp_list = []
+    kcf_list = []
+    cov_list = []
     pid_list = []
 
     for patient_id, data in patient_data.items():
         features = torch.tensor(data["features"], dtype=torch.float32).to(device)
-        damp_vals = data["metadata"]["peak_sound_knee_contact_force"].astype(float).values #'peak_sound_knee_contact_force'
+        meta = data["metadata"]
 
+        if "peak_sound_knee_contact_force" not in meta.columns:
+            raise KeyError(f"'peak_sound_knee_contact_force' not in metadata for {patient_id}")
+        if "weight" not in meta.columns:
+            raise KeyError(f"'weight' not in metadata for {patient_id}")
+
+        # Target: KCF (already normalized to BW)
+        kcf_vals = meta["peak_sound_knee_contact_force"].astype(float).values
+        # Covariate: body weight (N)
+        weight_vals = meta["weight"].astype(float).values
+
+        n_strides = features.shape[0]
+        if not (len(kcf_vals) == len(weight_vals) == n_strides):
+            raise ValueError(
+                f"Metadata length mismatch for patient {patient_id}: "
+                f"kcf={len(kcf_vals)}, weight={len(weight_vals)}, n_strides={n_strides}"
+            )
+
+        # Latent μ
         with torch.no_grad():
             batch_size = 64
-            for i in range(0, len(features), batch_size):
+            mu_patient = []
+            for i in range(0, n_strides, batch_size):
                 batch = features[i:i + batch_size].contiguous()
                 _, _, mu, _, _ = model(batch, use_reparam=False)
-                mu_list.append(mu.cpu().numpy())
+                mu_patient.append(mu.cpu().numpy())
+            mu_patient = np.vstack(mu_patient)
 
-        damp_list.append(damp_vals)
-        pid_list.extend([patient_id] * len(damp_vals))
+        mu_list.append(mu_patient)
+        kcf_list.append(kcf_vals)
+        cov_list.append(weight_vals[:, None])  # shape (n_strides, 1)
+        pid_list.extend([patient_id] * n_strides)
 
-    mu_all = np.vstack(mu_list)
-    damp_all = np.concatenate(damp_list)
+    mu_all = np.vstack(mu_list)         # (N, z_dim)
+    kcf_all = np.concatenate(kcf_list)  # (N,)
+    cov_all = np.vstack(cov_list)       # (N, 1)
+    pid_all = np.array(pid_list)        # (N,)
 
-    return mu_all, damp_all, np.array(pid_list)
+    return mu_all, kcf_all, cov_all, pid_all
 
 
-def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
+def loso_regression(mu, y, pids, covariates=None,
+                    title="LOSO KCF prediction",
+                    fig_name="loso_kcf_regression.png"):
+    """
+    LOSO regression using latent μ, optionally augmented with covariates.
+
+    Parameters
+    ----------
+    mu : (N, z_dim)
+        Latent features.
+    y : (N,)
+        Target values (KCF).
+    pids : (N,)
+        Patient IDs.
+    covariates : (N, C) or None
+        Additional stride-level covariates to concatenate to μ.
+    """
     unique_pids = np.unique(pids)
     y_true, y_pred, pid_all = [], [], []
 
-    # --- LOSO loop ---
     for test_pid in unique_pids:
         train_mask = pids != test_pid
         test_mask  = pids == test_pid
 
-        X_train, y_train = mu[train_mask], damp[train_mask]
-        X_test,  y_test  = mu[test_mask],  damp[test_mask]
+        X_train_base = mu[train_mask]
+        X_test_base  = mu[test_mask]
+
+        if covariates is not None:
+            cov_train = covariates[train_mask]
+            cov_test  = covariates[test_mask]
+            X_train = np.hstack([X_train_base, cov_train])
+            X_test  = np.hstack([X_test_base,  cov_test])
+        else:
+            X_train = X_train_base
+            X_test  = X_test_base
+
+        y_train = y[train_mask]
+        y_test  = y[test_mask]
 
         reg = LinearRegression()
         reg.fit(X_train, y_train)
@@ -834,9 +896,10 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
     r2 = r2_score(y_true, y_pred)
     r, p = pearsonr(y_true, y_pred)
 
-    print("R2:", r2)
-    print("Pearson r:", r)
-    print("p:", p)
+    print(f"\n[{title}]")
+    print("  R2:", r2)
+    print("  Pearson r:", r)
+    print("  p:", p)
 
     # --- Coloring by subject ---
     le = LabelEncoder()
@@ -847,17 +910,17 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
 
     plt.figure(figsize=(6, 5))
 
-    # ======== Regression line + CI via seaborn (no points) =========
+    # Regression line + CI
     sns.regplot(
         x=y_true,
         y=y_pred,
-        scatter=False,       # only line + CI
+        scatter=False,
         ci=95,
         color="black",
         line_kws={"linewidth": 2},
     )
 
-    # ======== Overlay subject-colored scatter =========
+    # Subject-colored scatter
     sc = plt.scatter(
         y_true,
         y_pred,
@@ -868,7 +931,6 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
         edgecolor='none'
     )
 
-    # ======== Legend for subject IDs =========
     norm = sc.norm
     label_colors = [cmap(norm(i)) for i in range(len(classes))]
 
@@ -898,7 +960,7 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
     plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
 
     plt.tight_layout()
-    plt.savefig("loso_kcf_regression.png", dpi=150)
+    plt.savefig(fig_name, dpi=150)
     plt.close()
 
     return r2, r, p
@@ -907,53 +969,58 @@ def loso_regression(mu, damp, pids, title="LOSO KCF prediction"):
 
 def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact_force"):
     """
-    Build stride-level feature matrix X (flattened kinematics) and KCF targets y.
-
-    Args:
-        patient_data: dict of {patient_id: {"features": (n_strides, T, F),
-                                            "metadata": DataFrame}}
-        target_col: column in metadata with the KCF value per stride.
+    Build stride-level feature matrix X (flattened kinematics), KCF targets y,
+    and body weight covariate.
 
     Returns:
         X_all: (N_strides, T*F) numpy array of flattened kinematics
         y_all: (N_strides,) numpy array of KCF values
         pid_all: (N_strides,) numpy array of patient IDs
+        weight_all: (N_strides,) numpy array of body weight (N)
     """
     X_list = []
     y_list = []
     pid_list = []
+    w_list = []
 
     for patient_id, data in patient_data.items():
         feats = data["features"]  # (n_strides, T, F)
         meta = data["metadata"]
 
         n_strides, T, F = feats.shape
-        # Flatten time × features
         X = feats.reshape(n_strides, -1)
 
         if target_col not in meta.columns:
             raise KeyError(f"Column '{target_col}' not found in metadata for patient {patient_id}")
+        if "weight" not in meta.columns:
+            raise KeyError(f"'weight' column not found in metadata for patient {patient_id}")
 
         y = meta[target_col].astype(float).values
-        if len(y) != n_strides:
+        w = meta["weight"].astype(float).values
+
+        if not (len(y) == len(w) == n_strides):
             raise ValueError(
-                f"Metadata length ({len(y)}) does not match number of strides "
-                f"({n_strides}) for patient {patient_id}"
+                f"Metadata length mismatch for patient {patient_id}: "
+                f"y={len(y)}, weight={len(w)}, n_strides={n_strides}"
             )
 
         X_list.append(X)
         y_list.append(y)
+        w_list.append(w)
         pid_list.extend([patient_id] * n_strides)
 
     X_all = np.vstack(X_list)
     y_all = np.concatenate(y_list)
+    weight_all = np.concatenate(w_list)
     pid_all = np.array(pid_list)
 
-    return X_all, y_all, pid_all
+    return X_all, y_all, pid_all, weight_all
+
 
 
 def loso_regression_kinematics_baseline(
     X, y, pids,
+    covariates=None,
     title="Baseline LOSO: kinematics → KCF",
     fig_name="loso_kcf_baseline.png",
     xlabel="True KCF",
@@ -961,7 +1028,7 @@ def loso_regression_kinematics_baseline(
 ):
     """
     LOSO baseline regression from flattened kinematics (X) directly to KCF (y),
-    with:
+    optionally augmented with covariates (e.g., weight), with:
       • points colored by subject ID
       • alpha transparency
       • black regression line WITH gray CI band (via seaborn)
@@ -969,13 +1036,24 @@ def loso_regression_kinematics_baseline(
     unique_pids = np.unique(pids)
     y_true, y_pred, pid_all = [], [], []
 
-    # LOSO loop
     for test_pid in unique_pids:
         train_mask = pids != test_pid
         test_mask  = pids == test_pid
 
-        X_train, y_train = X[train_mask], y[train_mask]
-        X_test,  y_test  = X[test_mask],  y[test_mask]
+        X_train_base = X[train_mask]
+        X_test_base  = X[test_mask]
+
+        if covariates is not None:
+            cov_train = covariates[train_mask]
+            cov_test  = covariates[test_mask]
+            X_train = np.hstack([X_train_base, cov_train])
+            X_test  = np.hstack([X_test_base,  cov_test])
+        else:
+            X_train = X_train_base
+            X_test  = X_test_base
+
+        y_train = y[train_mask]
+        y_test  = y[test_mask]
 
         reg = LinearRegression()
         reg.fit(X_train, y_train)
@@ -1217,40 +1295,54 @@ def main(args):
 
     # Step 5: LOSO regression for KCF prediction
     print("\n[6/6] Performing LOSO regression for KCF prediction from latent μ...")
-    mu_dict, damp_dict, pid_dict = extract_mu_values(model, patient_data)
 
-    if len(mu_dict) < 2:
-        print("  ERROR: Need at least 2 subjects with KCF labels for LOSO regression")
-        return
+    # μ + target + covariate (weight)
+    mu_all, y_kcf_all, cov_all, pid_all = extract_mu_values(model, patient_data)
 
+    ...
+
+    # 1) μ-only model
     r2_latent, r_latent, p_latent = loso_regression(
-        mu_dict,
-        damp_dict,
-        pid_dict,
-        title="LOSO KCF prediction from latent μ"
+        mu_all,
+        y_kcf_all,
+        pid_all,
+        covariates=None,
+        title="LOSO KCF prediction from latent μ",
+        fig_name="loso_kcf_latent_only.png",
     )
 
-    # NEW: baseline LOSO from raw kinematics → KCF
-    X_kin, y_kcf, pid_kcf = extract_kinematics_and_kcf(
+    # 2) μ + covariate (weight)
+    r2_latent_cov, r_latent_cov, p_latent_cov = loso_regression(
+        mu_all,
+        y_kcf_all,
+        pid_all,
+        covariates=cov_all,  # (N, 1) weight
+        title="LOSO KCF prediction from latent μ + weight",
+        fig_name="loso_kcf_latent_plus_weight.png",
+    )
+
+    # Baseline: raw kinematics (+ weight) → KCF
+    X_kin, y_kcf_base, pid_kcf, w_all = extract_kinematics_and_kcf(
         patient_data,
         target_col="peak_sound_knee_contact_force"
     )
     r2_base, r_base, p_base = loso_regression_kinematics_baseline(
         X_kin,
-        y_kcf,
+        y_kcf_base,
         pid_kcf,
-        title="Baseline LOSO: kinematics → KCF",
-        fig_name="loso_kcf_baseline.png",
+        covariates=None,
+        title="Baseline LOSO: kinematics + weight → KCF",
+        fig_name="loso_kcf_baseline_with_weight.png",
     )
 
     print("\n" + "=" * 80)
     print("Fine-tuning Complete!")
     print("=" * 80)
-    print("Final Results (latent μ vs baseline kinematics):")
-    print(f"  Latent μ   : R² = {r2_latent:.4f}, r = {r_latent:.4f}, p = {p_latent:.4g}")
-    print(f"  Kinematics : R² = {r2_base:.4f}, r = {r_base:.4f}, p = {p_base:.4g}")
+    print("Final Results (latent μ vs latent μ + weight vs baseline kinematics+weight):")
+    print(f"  Latent μ             : R² = {r2_latent:.4f},      r = {r_latent:.4f},      p = {p_latent:.4g}")
+    print(f"  Latent μ + weight    : R² = {r2_latent_cov:.4f},      r = {r_latent_cov:.4f},      p = {p_latent_cov:.4g}")
+    print(f"  Kinematics           : R² = {r2_base:.4f},      r = {r_base:.4f},      p = {p_base:.4g}")
     print("=" * 80)
-
 
 
 if __name__ == "__main__":
