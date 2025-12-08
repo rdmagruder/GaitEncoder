@@ -170,9 +170,17 @@ def load_dataset_from_folder(dataset_path, joint_names):
                 reshaped_features = masked_features.values.reshape(n_strides, TIME_STEPS_PER_STRIDE, -1)
 
                 # Compute mask - check for zero variance
-                stride_variances = np.var(reshaped_features, axis=1)
-                zero_var_anywhere = np.any(stride_variances < VARIANCE_THRESHOLD, axis=0)
-                mask = (~zero_var_anywhere).astype(np.float32)
+                stride_variances = np.var(reshaped_features, axis=1)  # (n_strides, F)
+                zero_var_anywhere = np.any(stride_variances < VARIANCE_THRESHOLD, axis=0)  # (F,)
+                valid_mask = (~zero_var_anywhere).astype(np.float32)  # 1 = reconstructable, 0 = locked
+
+                # Apply feature importance weights
+                feature_importances = make_feature_importances(joint_names)  # shape (F,)
+                if feature_importances.shape[0] != valid_mask.shape[0]:
+                    raise ValueError("feature_importances size does not match feature dimension")
+
+                # Final mask: 0 for truly locked joints, weighted for others
+                mask = valid_mask * feature_importances  # shape (F,)
 
                 patient_data[patient_id]["features"].append(reshaped_features)
                 patient_data[patient_id]["metadata"].append(metadata)
@@ -412,7 +420,7 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
         model, optimizer, train_loader, val_loader, device,
         model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
         TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path,
-        label_key='peak_sound_knee_contact_force'
+        label_key='prepost' #peak_sound_knee_contact_force
     )
 
     # Only plot if explicitly requested (avoids clutter during CV)
@@ -464,7 +472,7 @@ def cross_validate_vae_hyperparams(
     # Hyperparameter grid
     alpha_list = [6]
     beta_list = [1]
-    gamma_list = [1]
+    gamma_list = [.1]
     lr_list = [5e-4]
 
     n_strides = combined_features.shape[0]
@@ -526,7 +534,7 @@ def cross_validate_vae_hyperparams(
                             model_copy, optimizer, train_loader, val_loader, device,
                             model_copy.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
                             TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path,
-                            label_key='peak_sound_knee_contact_force'
+                            label_key='prepost' #peak_sound_knee_contact_force
                         )
 
                         best_val = float(np.min(val_losses))
@@ -737,6 +745,33 @@ def compute_umap_diagnostics(model, combined_features, combined_metadata, model_
                   filename= f"umap_speed_{model_flag}.png")
     else:
         print("Warning: 'speed' column not found in metadata; skipping speed UMAP.")
+
+
+def make_feature_importances(joint_names):
+    F = len(joint_names)
+    w = np.ones(F, dtype=np.float32)
+
+    # 0: time – usually not necessary to reconstruct
+    w[0] = 1.0
+
+    # pelvis & lumbar – important for KCF
+    pelvis_idx = [1, 2, 3, 4, 5, 6]
+    lumbar_idx = [19, 20, 21]
+    w[pelvis_idx] = 1.2
+    w[lumbar_idx] = 1.0
+
+    # legs (ips + contra) – most important for KCF
+    leg_idx = [7, 8, 9, 10, 11, 12,
+               13, 14, 15, 16, 17, 18]
+    w[leg_idx] = 1.5   # heavier weight on lower limb
+
+    # arms – down-weight
+    arm_idx = [22, 23, 24, 25, 26,
+               27, 28, 29, 30, 31]
+    w[arm_idx] = 0.1
+
+    return w
+
 
 # ============================================================================
 # LOSO Regression Functions
