@@ -1,16 +1,13 @@
+# example_finetune_kcf.py
 """
-Example script for fine-tuning the gVAE model with your own data.
-
-This script demonstrates:
-1. Loading a pre-trained VAE model and normalization parameters
-2. Loading data from a folder
-3. 5-fold CV over VAE fine-tuning hyperparameters (alpha, beta, gamma, lr)
-4. Fine-tuning the model with the best hyperparameters on an 80-20 train/validation split by strides
-5. Using LOSO (Leave-One-Subject-Out) cross-validation to train a regressor
-6. Predicting 'KCF' labels and calculating aggregated R² score
+Fine-tune gVAE model, evaluate reconstruction/UMAPs, and train/save LOSO KCF regressors.
 
 Usage:
-    python example_finetune.py --data_folder /path/to/your/data
+    python example_finetune_kcf.py \
+        --data_folder /path/to/data \
+        --num_epochs 100 \
+        --save_path finetuned_model.pth \
+        --kcf_reg_dir finetuning_KCF
 """
 
 import os
@@ -32,8 +29,8 @@ matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-# NEW: for 5-fold CV
 from sklearn.model_selection import KFold
+import joblib
 
 # Import utilities from the project
 import utilsModels as uModels
@@ -43,12 +40,29 @@ import umap.umap_ as umap
 from sklearn.preprocessing import LabelEncoder
 from matplotlib.lines import Line2D
 
-
+# -----------------------------------------------------------------------------
 # Constants
+# -----------------------------------------------------------------------------
 TIME_STEPS_PER_STRIDE = 24
 VARIANCE_THRESHOLD = 1e-6
 
-# Set random seeds for reproducibility
+# Joint names (module-level so other scripts can import)
+JOINT_NAMES = [
+    'time',
+    'pelvis_tilt', 'pelvis_list', 'pelvis_rotation',
+    'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
+    'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips',
+    'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips',
+    'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra',
+    'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
+    'lumbar_extension', 'lumbar_bending', 'lumbar_rotation',
+    'arm_add_ips', 'arm_flex_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips',
+    'arm_add_contra', 'arm_flex_contra', 'arm_rot_contra', 'elbow_flex_contra', 'pro_sup_contra'
+]
+
+# -----------------------------------------------------------------------------
+# Reproducibility & device
+# -----------------------------------------------------------------------------
 def set_seed(seed=42):
     random.seed(seed)
     np.random.seed(seed)
@@ -57,17 +71,15 @@ def set_seed(seed=42):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-set_seed(42)
 
-# Device configuration
+set_seed(42)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {device}")
 
 
-# ============================================================================
-# Data Loading Functions
-# ============================================================================
-
+# -----------------------------------------------------------------------------
+# Data Loading
+# -----------------------------------------------------------------------------
 class CustomDataset(Dataset):
     """
     Custom Dataset to hold features, labels, and metadata.
@@ -78,7 +90,6 @@ class CustomDataset(Dataset):
         self.mask = []
         for i in range(len(mask)):
             num_strides = features[i].shape[0]
-            # Ensure mask is 2D and extract first row
             if mask[i].ndim == 1:
                 mask_row = mask[i]
             elif mask[i].ndim == 2:
@@ -86,7 +97,6 @@ class CustomDataset(Dataset):
             else:
                 raise ValueError(f"Expected mask to be 1D or 2D, got {mask[i].ndim}D")
 
-            # Validate mask size matches feature dimensions
             expected_features = features[i].shape[2]
             if len(mask_row) != expected_features:
                 raise ValueError(f"Mask size {len(mask_row)} doesn't match feature size {expected_features}")
@@ -126,7 +136,6 @@ def load_subject_data(subject_folder):
     else:
         raise FileNotFoundError(f"DataFrame or MetaData file not found in {subject_folder}")
 
-    # Ensure metadata rows match dataframe rows (dataframe rows should be divisible by TIME_STEPS_PER_STRIDE)
     if len(dataframe) % TIME_STEPS_PER_STRIDE != 0:
         raise ValueError(f"Dataframe length is not a multiple of {TIME_STEPS_PER_STRIDE} in {subject_folder}")
     if len(metadata) != (len(dataframe) // TIME_STEPS_PER_STRIDE):
@@ -135,31 +144,49 @@ def load_subject_data(subject_folder):
     return dataframe, metadata
 
 
+def make_feature_importances(joint_names):
+    F = len(joint_names)
+    w = np.ones(F, dtype=np.float32)
+
+    # 0: time
+    w[0] = 1.0
+
+    # pelvis & lumbar – important for KCF
+    pelvis_idx = [1, 2, 3, 4, 5, 6]
+    lumbar_idx = [19, 20, 21]
+    w[pelvis_idx] = 1.2
+    w[lumbar_idx] = 1.0
+
+    # legs (ips + contra) – most important for KCF
+    leg_idx = [7, 8, 9, 10, 11, 12,
+               13, 14, 15, 16, 17, 18]
+    w[leg_idx] = 1.5
+
+    # arms – down-weight
+    arm_idx = [22, 23, 24, 25, 26,
+               27, 28, 29, 30, 31]
+    w[arm_idx] = 0.1
+
+    return w
+
+
 def load_dataset_from_folder(dataset_path, joint_names):
     """
     Load all subject data from a folder.
 
-    Args:
-        dataset_path: Path to folder containing subject subfolders
-        joint_names: List of joint names to use
-
     Returns:
-        patient_data: Dictionary with patient IDs as keys
+        patient_data: dict with patient IDs as keys.
     """
     patient_data = defaultdict(lambda: {"features": [], "metadata": [], "masks": []})
-
-    # Define columns to exclude
     exclude_columns = {"knee_angle_r_beta", "knee_angle_l_beta"}
 
     for subject_folder in os.listdir(dataset_path):
         subject_path = os.path.join(dataset_path, subject_folder)
         if os.path.isdir(subject_path):
             try:
-                # Load subject data
                 features, metadata = load_subject_data(subject_path)
                 patient_id = metadata['patientId'].iloc[0]
 
-                # Remove unwanted columns from features
                 keep_columns = [col for col in features.columns if col not in exclude_columns]
                 masked_features = features[keep_columns].copy()
                 for col in keep_columns:
@@ -167,20 +194,19 @@ def load_dataset_from_folder(dataset_path, joint_names):
                         masked_features[col] = 0
 
                 n_strides = len(masked_features) // TIME_STEPS_PER_STRIDE
-                reshaped_features = masked_features.values.reshape(n_strides, TIME_STEPS_PER_STRIDE, -1)
+                reshaped_features = masked_features.values.reshape(
+                    n_strides, TIME_STEPS_PER_STRIDE, -1
+                )
 
-                # Compute mask - check for zero variance
-                stride_variances = np.var(reshaped_features, axis=1)  # (n_strides, F)
-                zero_var_anywhere = np.any(stride_variances < VARIANCE_THRESHOLD, axis=0)  # (F,)
-                valid_mask = (~zero_var_anywhere).astype(np.float32)  # 1 = reconstructable, 0 = locked
+                # mask: zero-variance check
+                stride_variances = np.var(reshaped_features, axis=1)
+                zero_var_anywhere = np.any(stride_variances < VARIANCE_THRESHOLD, axis=0)
+                valid_mask = (~zero_var_anywhere).astype(np.float32)
 
-                # Apply feature importance weights
-                feature_importances = make_feature_importances(joint_names)  # shape (F,)
+                feature_importances = make_feature_importances(joint_names)
                 if feature_importances.shape[0] != valid_mask.shape[0]:
                     raise ValueError("feature_importances size does not match feature dimension")
-
-                # Final mask: 0 for truly locked joints, weighted for others
-                mask = valid_mask * feature_importances  # shape (F,)
+                mask = valid_mask * feature_importances
 
                 patient_data[patient_id]["features"].append(reshaped_features)
                 patient_data[patient_id]["metadata"].append(metadata)
@@ -189,7 +215,6 @@ def load_dataset_from_folder(dataset_path, joint_names):
             except Exception as e:
                 print(f"Error loading data for {subject_folder}: {e}")
 
-    # Combine features and metadata for each patient
     for patient_id, data in patient_data.items():
         data["features"] = np.vstack(data["features"])
         data["metadata"] = pd.concat(data["metadata"], ignore_index=True)
@@ -198,24 +223,21 @@ def load_dataset_from_folder(dataset_path, joint_names):
     return patient_data
 
 
-# NEW: helper to get combined arrays for CV / splitting
 def combine_patient_data(patient_data):
     """
     Combine all patient data into single feature/metadata/mask arrays.
-    Ensures that there is ONE mask row per stride, matching features.shape[0].
     """
     all_features = []
     all_metadata = []
     all_masks = []
 
     for _, data in patient_data.items():
-        feats = data["features"]          # (n_strides, T, F)
-        meta = data["metadata"]           # length n_strides
-        mask_arr = data["mask"]           # (n_files, F) or (F,)
+        feats = data["features"]
+        meta = data["metadata"]
+        mask_arr = data["mask"]
 
         n_strides = feats.shape[0]
 
-        # Get a 1D mask row (per feature)
         if mask_arr.ndim == 1:
             mask_row = mask_arr
         elif mask_arr.ndim == 2:
@@ -228,101 +250,35 @@ def combine_patient_data(patient_data):
                 f"Mask length {mask_row.shape[0]} does not match feature dim {feats.shape[2]}"
             )
 
-        # Repeat this mask for each stride of this patient
-        repeated_mask = np.repeat(mask_row[None, :], n_strides, axis=0)  # (n_strides, F)
+        repeated_mask = np.repeat(mask_row[None, :], n_strides, axis=0)
 
         all_features.append(feats)
         all_metadata.append(meta)
         all_masks.append(repeated_mask)
 
-    combined_features = np.vstack(all_features)            # (N_strides_total, T, F)
+    combined_features = np.vstack(all_features)
     combined_metadata = pd.concat(all_metadata, ignore_index=True)
-    combined_masks = np.vstack(all_masks)                  # (N_strides_total, F)
+    combined_masks = np.vstack(all_masks)
 
-    # Sanity check
-    assert combined_features.shape[0] == combined_masks.shape[0] == len(combined_metadata), \
-        "Mismatch: strides, masks, and metadata must have same length."
-
+    assert combined_features.shape[0] == combined_masks.shape[0] == len(combined_metadata)
     return combined_features, combined_metadata, combined_masks
 
 
-
-def split_by_strides(patient_data, train_ratio=0.80):
-    """
-    Split dataset 80-20 by strides (not by participants).
-    All participant data is combined.
-
-    Args:
-        patient_data: Dictionary of patient data
-        train_ratio: Ratio of training data (default 0.80)
-
-    Returns:
-        train_loader, val_loader
-    """
-    combined_features, combined_metadata, combined_masks = combine_patient_data(patient_data)
-
-    # Split by strides
-    n_strides = len(combined_features)
-    indices = np.arange(n_strides)
-    np.random.shuffle(indices)
-
-    split_idx = int(n_strides * train_ratio)
-    train_indices = indices[:split_idx]
-    val_indices = indices[split_idx:]
-
-    # Create datasets
-    train_features = [combined_features[train_indices]]
-    train_metadata = combined_metadata.iloc[train_indices]
-    train_masks = [combined_masks[train_indices]]
-
-    val_features = [combined_features[val_indices]]
-    val_metadata = combined_metadata.iloc[val_indices]
-    val_masks = [combined_masks[val_indices]]
-
-    # Create dataloaders
-    train_dataset = CustomDataset(train_features, train_metadata, train_masks)
-    val_dataset = CustomDataset(val_features, val_metadata, val_masks)
-
-    train_loader = DataLoader(
-        train_dataset, batch_size=64, shuffle=True,
-        collate_fn=custom_collate_fn, pin_memory=True
-    )
-    val_loader = DataLoader(
-        val_dataset, batch_size=64, shuffle=False,
-        collate_fn=custom_collate_fn, pin_memory=True
-    )
-
-    return train_loader, val_loader
-
-
-# ============================================================================
-# Model Fine-tuning Functions
-# ============================================================================
-
-def load_pretrained_model(model_path, mean_path, std_path, input_dim, hidden_layers, z_dims,
-                          dropout=0.1, use_gs_regressor=True):
+# -----------------------------------------------------------------------------
+# Model loading & fine-tuning
+# -----------------------------------------------------------------------------
+def load_pretrained_model(
+        model_path, mean_path, std_path,
+        input_dim, hidden_layers, z_dims,
+        dropout=0.1, use_gs_regressor=True
+):
     """
     Load pre-trained VAE model and normalization parameters.
-
-    Args:
-        model_path: Path to saved model weights
-        mean_path: Path to normalization mean
-        std_path: Path to normalization std
-        input_dim: Input dimension (num_joints * time_steps)
-        hidden_layers: List of hidden layer sizes
-        z_dims: Latent dimension size
-        dropout: Dropout rate
-        use_gs_regressor: Whether to use gait speed regressor
-
-    Returns:
-        model, mean, std
     """
-    # Load normalization parameters
     mean = torch.tensor(np.load(mean_path), dtype=torch.float32).to(device)
     std = torch.tensor(np.load(std_path), dtype=torch.float32).to(device)
-    std[std == 0] = 1e-6  # Prevent division by zero
+    std[std == 0] = 1e-6
 
-    # Create model
     model = uModels.VariationalAutoEncoder(
         input_dim,
         hidden_layers,
@@ -334,34 +290,25 @@ def load_pretrained_model(model_path, mean_path, std_path, input_dim, hidden_lay
         normalize=(mean, std)
     ).to(device)
 
-    # Load pre-trained weights with backward compatibility
     try:
         model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     except TypeError:
-        # Fallback for older PyTorch versions that don't support weights_only
         model.load_state_dict(torch.load(model_path, map_location=device))
 
     return model, mean, std
+
 
 def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True):
     """
     Unfreeze:
         - last encoder block
         - μ/logvar heads
-        - entire decoder (but lower LR)
-    Freeze:
-        - encoder first block
+        - entire decoder (lower LR)
     """
-
-    # 1) Freeze everything first
     for p in model.parameters():
         p.requires_grad = False
 
-    # ---- ENCODER ----
-    # encoder.layers = [Lin, LN, ReLU, Dropout,  Lin, LN, ReLU, Dropout]
-    # last 4 entries belong to the 256→128 block
     enc_last_block = model.encoder.layers[-4:]
-
     for layer in enc_last_block:
         for p in layer.parameters():
             p.requires_grad = True
@@ -371,14 +318,11 @@ def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True)
     for p in model.encoder.fc_log_var.parameters():
         p.requires_grad = True
 
-    # ---- DECODER ----
-    # unfreeze decoder but with smaller LR later on
     decoder_params = []
     for p in model.decoder.parameters():
         p.requires_grad = True
         decoder_params.append(p)
 
-    # ---- PARAM GROUPS ----
     enc_head_params = list(model.encoder.fc_mu.parameters()) + \
                       list(model.encoder.fc_log_var.parameters()) + \
                       [p for layer in enc_last_block for p in layer.parameters()]
@@ -396,22 +340,15 @@ def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True)
     optimizer = torch.optim.Adam(param_groups, weight_decay=1e-6)
     return optimizer
 
-def finetune_model(model, train_loader, val_loader, num_epochs=100,
-                   learning_rate=1e-4, alpha=4, beta=1, gamma=1,
-                   save_path="finetuned_model.pth", plot_loss=False):
-    """
-    Fine-tune the VAE model on new data.
 
-    Args:
-        model: Pre-trained VAE model
-        train_loader: Training data loader
-        val_loader: Validation data loader
-        num_epochs: Number of epochs to train
-        learning_rate: Learning rate
-        alpha, beta, gamma: Loss weights
-        save_path: Path to save fine-tuned model
-        plot_loss (bool): If True, plot validation loss curve (final tuning only).
-    """
+def finetune_model(
+        model, train_loader, val_loader,
+        num_epochs=100,
+        learning_rate=1e-4,
+        alpha=4, beta=1, gamma=1,
+        save_path="finetuned_model.pth",
+        plot_loss=False
+):
     optimizer = set_finetune_params(model, lr_main=learning_rate, lr_decoder=learning_rate / 10)
     scale_cache = (alpha, beta, gamma, "MAE")
 
@@ -420,10 +357,9 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
         model, optimizer, train_loader, val_loader, device,
         model.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
         TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, save_path,
-        label_key='prepost' #peak_sound_knee_contact_force
+        label_key='prepost'
     )
 
-    # Only plot if explicitly requested (avoids clutter during CV)
     if plot_loss:
         try:
             epochs = np.arange(1, len(val_losses) + 1)
@@ -440,7 +376,6 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
         except Exception as e:
             print(f"Warning: could not plot validation loss: {e}")
 
-    # Load best model weights
     try:
         model.load_state_dict(torch.load(save_path, weights_only=True))
     except TypeError:
@@ -450,29 +385,24 @@ def finetune_model(model, train_loader, val_loader, num_epochs=100,
     return model
 
 
-
-# NEW: 5-fold CV over hyperparameters
 def cross_validate_vae_hyperparams(
-    base_model,
-    pretrained_state,
-    combined_features,
-    combined_metadata,
-    combined_masks,
-    num_epochs=50,
-    batch_size=64
+        base_model,
+        pretrained_state,
+        combined_features,
+        combined_metadata,
+        combined_masks,
+        num_epochs=50,
+        batch_size=64
 ):
     """
-    Perform 5-fold CV to select best (alpha, beta, gamma, learning_rate).
-
-    Returns:
-        best_config: dict with keys 'alpha', 'beta', 'gamma', 'lr'
+    5-fold CV to choose (alpha, beta, gamma, lr).
+    Currently the grid is a single point but kept generic.
     """
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
-    # Hyperparameter grid
     alpha_list = [6]
     beta_list = [1]
-    gamma_list = [.1]
+    gamma_list = [0.1]
     lr_list = [5e-4]
 
     n_strides = combined_features.shape[0]
@@ -483,7 +413,6 @@ def cross_validate_vae_hyperparams(
     best_config = None
     best_cv_loss = float("inf")
 
-    # Iterate over hyperparameter combinations
     for alpha in alpha_list:
         for beta in beta_list:
             for gamma in gamma_list:
@@ -492,19 +421,17 @@ def cross_validate_vae_hyperparams(
                     print(f"\n[CV] Evaluating hyperparameters: {combo_name}")
                     fold_losses = []
 
-                    # 5-fold CV
                     for fold_idx, (train_idx, val_idx) in enumerate(kf.split(indices)):
-                        print(f"  Fold {fold_idx+1}/5")
+                        print(f"  Fold {fold_idx + 1}/5")
 
                         set_seed(42)
-
-                        # Fresh copy of the base (pretrained) model for each fold
                         model_copy = copy.deepcopy(base_model).to(device)
                         model_copy.load_state_dict(pretrained_state)
 
-                        optimizer = set_finetune_params(model_copy, lr_main=lr, lr_decoder=lr / 10)
+                        optimizer = set_finetune_params(
+                            model_copy, lr_main=lr, lr_decoder=lr / 10
+                        )
 
-                        # Build train/val datasets for this fold
                         train_features = [combined_features[train_idx]]
                         train_metadata = combined_metadata.iloc[train_idx]
                         train_masks = [combined_masks[train_idx]]
@@ -526,15 +453,13 @@ def cross_validate_vae_hyperparams(
                         )
 
                         scale_cache = (alpha, beta, gamma, "MAE")
-
-                        # Temporary path for this fold (overwritten each time)
                         tmp_path = "tmp_cv_vae.pth"
 
                         _, val_losses, _ = uTraining.train_vae_save_best(
                             model_copy, optimizer, train_loader, val_loader, device,
                             model_copy.encoder.fc_mu.in_features // TIME_STEPS_PER_STRIDE,
                             TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path,
-                            label_key='prepost' #peak_sound_knee_contact_force
+                            label_key='prepost'
                         )
 
                         best_val = float(np.min(val_losses))
@@ -562,29 +487,18 @@ def cross_validate_vae_hyperparams(
 
     return best_config
 
-def freeze_module(m):
-    for p in m.parameters():
-        p.requires_grad = False
 
+# -----------------------------------------------------------------------------
+# Reconstruction & UMAP diagnostics
+# -----------------------------------------------------------------------------
 def compute_reconstruction_mae(model, combined_features, joint_names, batch_size=64):
     """
-    Compute reconstruction MAE (in degrees) across all strides, using only angle
-    DOFs (excluding time and pelvis translations).
-
-    Args:
-        model: trained VAE
-        combined_features: numpy array of shape (n_strides, T, F)
-        joint_names: list of joint names matching the feature dimension
-        batch_size: stride batch size for evaluation
-
-    Returns:
-        mae_per_stride: numpy array of shape (n_strides,) with per-stride MAE
+    Compute reconstruction MAE (in degrees) across all strides, using only angle DOFs.
     """
     model.eval()
     features = torch.tensor(combined_features, dtype=torch.float32, device=device)
     n_strides, T, F = features.shape
 
-    # Indices of angle variables (exclude time and pelvis translations)
     exclude_names = {'time', 'pelvis_tx', 'pelvis_ty', 'pelvis_tz'}
     angle_indices = [i for i, name in enumerate(joint_names) if name not in exclude_names]
 
@@ -597,19 +511,14 @@ def compute_reconstruction_mae(model, combined_features, joint_names, batch_size
     with torch.no_grad():
         for start in range(0, n_strides, batch_size):
             end = start + batch_size
-            batch = features[start:end].contiguous() # (B, T, F)
-
-            # Forward pass: assume model returns (x_recon, ..., mu, ...)
+            batch = features[start:end].contiguous()
             x_recon, _, _, _, _ = model(batch, use_reparam=False)
 
-            # Restrict to angle channels
             batch_orig = batch[..., angle_indices]
             batch_recon = x_recon[..., angle_indices]
 
-            # Absolute error over time × channels
-            diff = torch.abs(batch_recon - batch_orig)  # (B, T, n_angles)
-            mae_stride = diff.view(diff.shape[0], -1).mean(dim=1)  # (B,)
-
+            diff = torch.abs(batch_recon - batch_orig)
+            mae_stride = diff.view(diff.shape[0], -1).mean(dim=1)
             mae_list.append(mae_stride.cpu().numpy())
 
     mae_per_stride = np.concatenate(mae_list)
@@ -619,18 +528,8 @@ def compute_reconstruction_mae(model, combined_features, joint_names, batch_size
     print(f"\nReconstruction MAE (angles only): {mean_mae:.3f} ± {std_mae:.3f} degrees")
     return mae_per_stride
 
-def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1):
-    """
-    Compute a 2D UMAP of latent features and color points by labels.
 
-    Args:
-        mu: numpy array of shape (n_samples, z_dim)
-        labels: array-like of shape (n_samples,)
-        title: plot title
-        legend: legend title
-        filename: where to save the figure (e.g. 'umap_subject.png')
-    """
-    # Encode labels to integers for coloring
+def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1):
     le = LabelEncoder()
     y = le.fit_transform(labels)
     classes = le.classes_
@@ -641,14 +540,11 @@ def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1)
         n_components=2,
         random_state=42,
     )
-    embedding = reducer.fit_transform(mu)  # (n_samples, 2)
+    embedding = reducer.fit_transform(mu)
 
     plt.figure(figsize=(8, 5), constrained_layout=True)
-
-    # Discrete colormap
     cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
 
-    # Scatter: let matplotlib handle normalization
     sc = plt.scatter(
         embedding[:, 0],
         embedding[:, 1],
@@ -658,10 +554,7 @@ def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1)
         s=10,
     )
 
-    # Get the *actual* colors used for each integer label from the scatter's colormap+norm
     label_colors = [sc.cmap(sc.norm(i)) for i in range(len(classes))]
-
-    # Build legend with matching colors
     handles = []
     for cls, col in zip(classes, label_colors):
         handles.append(
@@ -690,14 +583,10 @@ def plot_umap(mu, labels, title, legend, filename, n_neighbors=15, min_dist=0.1)
     plt.close()
     print(f"Saved {title} to {filename}")
 
+
 def compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="original"):
     """
-    Extract stride-level latent μ and generate UMAPs colored by:
-      - subject ID (patientId)
-      - dampening
-      - speed
-
-    Assumes combined_metadata has columns: 'patientId', 'dampening', 'speed'.
+    Extract μ and generate UMAPs colored by subject ID, dampening, and speed.
     """
     model.eval()
     features = torch.tensor(combined_features, dtype=torch.float32, device=device)
@@ -713,83 +602,49 @@ def compute_umap_diagnostics(model, combined_features, combined_metadata, model_
             _, _, mu, _, _ = model(batch, use_reparam=False)
             mu_list.append(mu.cpu().numpy())
 
-    mu_all = np.vstack(mu_list)  # (n_strides, z_dim)
+    mu_all = np.vstack(mu_list)
 
-    # Subject ID
     if 'patientId' in combined_metadata.columns:
         subj_labels = combined_metadata['patientId'].values
-        plot_umap(mu_all, subj_labels,
-                  title= f"UMAP of μ colored by Subject ID: {model_flag}",
-                    legend="Subject ID",
-                  # filename is dynamic based on model_flag
-                  filename= f"umap_subject_{model_flag}.png")
-    else:
-        print("Warning: 'patientId' column not found in metadata; skipping subject UMAP.")
+        plot_umap(
+            mu_all, subj_labels,
+            title=f"UMAP of μ colored by Subject ID: {model_flag}",
+            legend="Subject ID",
+            filename=f"umap_subject_{model_flag}.png"
+        )
 
-    # Dampening
     if 'prepost' in combined_metadata.columns:
         damp_labels = combined_metadata['prepost'].values
-        plot_umap(mu_all, damp_labels,
-                  title= f"UMAP of μ colored by Dampening: {model_flag}",
-                  legend="Dampening",
-                  filename= f"umap_dampening_{model_flag}.png")
-    else:
-        print("Warning: 'dampening' column not found in metadata; skipping dampening UMAP.")
+        plot_umap(
+            mu_all, damp_labels,
+            title=f"UMAP of μ colored by Dampening: {model_flag}",
+            legend="Dampening",
+            filename=f"umap_dampening_{model_flag}.png"
+        )
 
-    # Speed
     if 'gait_speed' in combined_metadata.columns:
         speed_labels = combined_metadata['gait_speed'].values
-        plot_umap(mu_all, speed_labels,
-                  title= f"UMAP of μ colored by Speed: {model_flag}",
-                    legend="Speed",
-                  filename= f"umap_speed_{model_flag}.png")
-    else:
-        print("Warning: 'speed' column not found in metadata; skipping speed UMAP.")
+        plot_umap(
+            mu_all, speed_labels,
+            title=f"UMAP of μ colored by Speed: {model_flag}",
+            legend="Speed",
+            filename=f"umap_speed_{model_flag}.png"
+        )
 
 
-def make_feature_importances(joint_names):
-    F = len(joint_names)
-    w = np.ones(F, dtype=np.float32)
-
-    # 0: time – usually not necessary to reconstruct
-    w[0] = 1.0
-
-    # pelvis & lumbar – important for KCF
-    pelvis_idx = [1, 2, 3, 4, 5, 6]
-    lumbar_idx = [19, 20, 21]
-    w[pelvis_idx] = 1.2
-    w[lumbar_idx] = 1.0
-
-    # legs (ips + contra) – most important for KCF
-    leg_idx = [7, 8, 9, 10, 11, 12,
-               13, 14, 15, 16, 17, 18]
-    w[leg_idx] = 1.5   # heavier weight on lower limb
-
-    # arms – down-weight
-    arm_idx = [22, 23, 24, 25, 26,
-               27, 28, 29, 30, 31]
-    w[arm_idx] = 0.1
-
-    return w
-
-
-# ============================================================================
-# LOSO Regression Functions
-# ============================================================================
-
+# -----------------------------------------------------------------------------
+# LOSO KCF Regression
+# -----------------------------------------------------------------------------
 def extract_mu_values(model, patient_data):
     """
-    Extract stride-level latent μ and targets/covariates for LOSO KCF regression.
+    Extract stride-level μ and targets/covariates for LOSO KCF regression.
 
     Returns
     -------
-    mu_all : (N_strides, z_dim)
-    kcf_all : (N_strides,)
-        peak_sound_knee_contact_force (target)
-    cov_all : (N_strides, 1)
-        Additional covariate: weight (body weight in N)
-    pid_all : (N_strides,)
-        Patient IDs per stride
+    mu_all : (N, z_dim)
+    kcf_all : (N,)
+    cov_all : (N, 1)  # weight
+    pid_all : (N,)
     """
     model.eval()
     mu_list = []
@@ -806,9 +661,7 @@ def extract_mu_values(model, patient_data):
         if "weight" not in meta.columns:
             raise KeyError(f"'weight' not in metadata for {patient_id}")
 
-        # Target: KCF (already normalized to BW)
         kcf_vals = meta["peak_sound_knee_contact_force"].astype(float).values
-        # Covariate: body weight (N)
         weight_vals = meta["weight"].astype(float).values
 
         n_strides = features.shape[0]
@@ -818,7 +671,6 @@ def extract_mu_values(model, patient_data):
                 f"kcf={len(kcf_vals)}, weight={len(weight_vals)}, n_strides={n_strides}"
             )
 
-        # Latent μ
         with torch.no_grad():
             batch_size = 64
             mu_patient = []
@@ -830,78 +682,88 @@ def extract_mu_values(model, patient_data):
 
         mu_list.append(mu_patient)
         kcf_list.append(kcf_vals)
-        cov_list.append(weight_vals[:, None])  # shape (n_strides, 1)
+        cov_list.append(weight_vals[:, None])
         pid_list.extend([patient_id] * n_strides)
 
-    mu_all = np.vstack(mu_list)         # (N, z_dim)
-    kcf_all = np.concatenate(kcf_list)  # (N,)
-    cov_all = np.vstack(cov_list)       # (N, 1)
-    pid_all = np.array(pid_list)        # (N,)
+    mu_all = np.vstack(mu_list)
+    kcf_all = np.concatenate(kcf_list)
+    cov_all = np.vstack(cov_list)
+    pid_all = np.array(pid_list)
 
     return mu_all, kcf_all, cov_all, pid_all
 
 
-def loso_regression(mu, y, pids, covariates=None,
-                    title="LOSO KCF prediction",
-                    fig_name="loso_kcf_regression.png"):
+def loso_regression(
+        mu, y, pids,
+        covariates=None,
+        title="LOSO KCF prediction",
+        fig_name="loso_kcf_regression.png",
+        save_dir=None,
+        model_tag="mu"
+):
     """
-    LOSO regression using latent μ, optionally augmented with covariates.
+    LOSO regression using μ (+ optional covariates).
 
-    Parameters
-    ----------
-    mu : (N, z_dim)
-        Latent features.
-    y : (N,)
-        Target values (KCF).
-    pids : (N,)
-        Patient IDs.
-    covariates : (N, C) or None
-        Additional stride-level covariates to concatenate to μ.
+    - Saves each subject's regressor if save_dir is provided.
+    - Prints R², r, p, and MAE ± SD.
     """
     unique_pids = np.unique(pids)
     y_true, y_pred, pid_all = [], [], []
+    abs_errors = []
+
+    if save_dir is not None:
+        os.makedirs(save_dir, exist_ok=True)
 
     for test_pid in unique_pids:
         train_mask = pids != test_pid
-        test_mask  = pids == test_pid
+        test_mask = pids == test_pid
 
         X_train_base = mu[train_mask]
-        X_test_base  = mu[test_mask]
+        X_test_base = mu[test_mask]
 
         if covariates is not None:
             cov_train = covariates[train_mask]
-            cov_test  = covariates[test_mask]
+            cov_test = covariates[test_mask]
             X_train = np.hstack([X_train_base, cov_train])
-            X_test  = np.hstack([X_test_base,  cov_test])
+            X_test = np.hstack([X_test_base, cov_test])
         else:
             X_train = X_train_base
-            X_test  = X_test_base
+            X_test = X_test_base
 
         y_train = y[train_mask]
-        y_test  = y[test_mask]
+        y_test = y[test_mask]
 
         reg = LinearRegression()
         reg.fit(X_train, y_train)
         preds = reg.predict(X_test)
 
+        # Save subject-specific regressor if requested
+        if save_dir is not None:
+            fname = f"kcf_reg_{model_tag}_{test_pid}.pkl"
+            fpath = os.path.join(save_dir, fname)
+            joblib.dump(reg, fpath)
+
         y_true.extend(y_test)
         y_pred.extend(preds)
         pid_all.extend([test_pid] * len(preds))
+        abs_errors.extend(np.abs(preds - y_test))
 
     y_true = np.array(y_true)
     y_pred = np.array(y_pred)
     pid_all = np.array(pid_all)
+    abs_errors = np.array(abs_errors)
 
-    # --- Metrics ---
     r2 = r2_score(y_true, y_pred)
     r, p = pearsonr(y_true, y_pred)
+    mae = float(abs_errors.mean())
+    mae_std = float(abs_errors.std())
 
     print(f"\n[{title}]")
-    print("  R2:", r2)
-    print("  Pearson r:", r)
-    print("  p:", p)
+    print(f"  R2    : {r2:.4f}")
+    print(f"  r, p  : {r:.4f}, {p:.4g}")
+    print(f"  MAE   : {mae:.4f} ± {mae_std:.4f}")
 
-    # --- Coloring by subject ---
+    # --- Plot with subjects colored ---
     le = LabelEncoder()
     pid_encoded = le.fit_transform(pid_all)
     classes = le.classes_
@@ -909,8 +771,6 @@ def loso_regression(mu, y, pids, covariates=None,
     cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
 
     plt.figure(figsize=(6, 5))
-
-    # Regression line + CI
     sns.regplot(
         x=y_true,
         y=y_pred,
@@ -920,7 +780,6 @@ def loso_regression(mu, y, pids, covariates=None,
         line_kws={"linewidth": 2},
     )
 
-    # Subject-colored scatter
     sc = plt.scatter(
         y_true,
         y_pred,
@@ -934,19 +793,18 @@ def loso_regression(mu, y, pids, covariates=None,
     norm = sc.norm
     label_colors = [cmap(norm(i)) for i in range(len(classes))]
 
-    handles = []
-    for cls, col in zip(classes, label_colors):
-        handles.append(
-            Line2D(
-                [0], [0],
-                marker='o',
-                linestyle='',
-                markerfacecolor=col,
-                markeredgecolor='none',
-                label=str(cls),
-                markersize=8,
-            )
+    handles = [
+        Line2D(
+            [0], [0],
+            marker='o',
+            linestyle='',
+            markerfacecolor=col,
+            markeredgecolor='none',
+            label=str(cls),
+            markersize=8,
         )
+        for cls, col in zip(classes, label_colors)
+    ]
 
     plt.legend(
         handles=handles,
@@ -958,25 +816,16 @@ def loso_regression(mu, y, pids, covariates=None,
     plt.xlabel("True KCF")
     plt.ylabel("Predicted KCF")
     plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
-
     plt.tight_layout()
     plt.savefig(fig_name, dpi=150)
     plt.close()
 
-    return r2, r, p
-
+    return r2, r, p, mae, mae_std
 
 
 def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact_force"):
     """
-    Build stride-level feature matrix X (flattened kinematics), KCF targets y,
-    and body weight covariate.
-
-    Returns:
-        X_all: (N_strides, T*F) numpy array of flattened kinematics
-        y_all: (N_strides,) numpy array of KCF values
-        pid_all: (N_strides,) numpy array of patient IDs
-        weight_all: (N_strides,) numpy array of body weight (N)
+    Build flattened kinematics (X) and KCF target (y) and pids & weight.
     """
     X_list = []
     y_list = []
@@ -984,7 +833,7 @@ def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact
     w_list = []
 
     for patient_id, data in patient_data.items():
-        feats = data["features"]  # (n_strides, T, F)
+        feats = data["features"]
         meta = data["metadata"]
 
         n_strides, T, F = feats.shape
@@ -1017,43 +866,38 @@ def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact
     return X_all, y_all, pid_all, weight_all
 
 
-
 def loso_regression_kinematics_baseline(
-    X, y, pids,
-    covariates=None,
-    title="Baseline LOSO: kinematics → KCF",
-    fig_name="loso_kcf_baseline.png",
-    xlabel="True KCF",
-    ylabel="Predicted KCF"
+        X, y, pids,
+        covariates=None,
+        title="Baseline LOSO: kinematics → KCF",
+        fig_name="loso_kcf_baseline.png",
+        xlabel="True KCF",
+        ylabel="Predicted KCF"
 ):
     """
-    LOSO baseline regression from flattened kinematics (X) directly to KCF (y),
-    optionally augmented with covariates (e.g., weight), with:
-      • points colored by subject ID
-      • alpha transparency
-      • black regression line WITH gray CI band (via seaborn)
+    LOSO baseline regression from raw kinematics (+ optional covariates) to KCF.
     """
     unique_pids = np.unique(pids)
     y_true, y_pred, pid_all = [], [], []
 
     for test_pid in unique_pids:
         train_mask = pids != test_pid
-        test_mask  = pids == test_pid
+        test_mask = pids == test_pid
 
         X_train_base = X[train_mask]
-        X_test_base  = X[test_mask]
+        X_test_base = X[test_mask]
 
         if covariates is not None:
             cov_train = covariates[train_mask]
-            cov_test  = covariates[test_mask]
+            cov_test = covariates[test_mask]
             X_train = np.hstack([X_train_base, cov_train])
-            X_test  = np.hstack([X_test_base,  cov_test])
+            X_test = np.hstack([X_test_base, cov_test])
         else:
             X_train = X_train_base
-            X_test  = X_test_base
+            X_test = X_test_base
 
         y_train = y[train_mask]
-        y_test  = y[test_mask]
+        y_test = y[test_mask]
 
         reg = LinearRegression()
         reg.fit(X_train, y_train)
@@ -1063,12 +907,10 @@ def loso_regression_kinematics_baseline(
         y_pred.extend(preds)
         pid_all.extend([test_pid] * len(preds))
 
-    # Convert
     y_true = np.array(y_true)
     y_pred = np.array(y_pred)
     pid_all = np.array(pid_all)
 
-    # Metrics
     r2 = r2_score(y_true, y_pred)
     r, p = pearsonr(y_true, y_pred)
 
@@ -1077,7 +919,6 @@ def loso_regression_kinematics_baseline(
     print("  Pearson r:", r)
     print("  p:", p)
 
-    # ======== Color scheme setup (same as latent plot) ===========
     le = LabelEncoder()
     pid_encoded = le.fit_transform(pid_all)
     classes = le.classes_
@@ -1085,19 +926,15 @@ def loso_regression_kinematics_baseline(
     cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
 
     plt.figure(figsize=(6, 5))
-
-    # ======== Draw regression line + CI with seaborn ===========
-    # We pass blank markers (transparent) so no seaborn dots appear.
     sns.regplot(
         x=y_true,
         y=y_pred,
-        scatter=False,        # no points, only the line + CI
+        scatter=False,
         ci=95,
-        color="black",        # regression line color
+        color="black",
         line_kws={"linewidth": 2},
     )
 
-    # ======== Overlay our subject-colored scatter ===========
     sc = plt.scatter(
         y_true,
         y_pred,
@@ -1108,7 +945,6 @@ def loso_regression_kinematics_baseline(
         edgecolor='none'
     )
 
-    # ======== Build subject legend ===========
     norm = sc.norm
     label_colors = [cmap(norm(i)) for i in range(len(classes))]
 
@@ -1132,11 +968,9 @@ def loso_regression_kinematics_baseline(
         loc='upper left'
     )
 
-    # Labels & title
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
     plt.title(f"{title}\nR² = {r2:.3f}, r = {r:.3f}")
-
     plt.tight_layout()
     plt.savefig(fig_name, dpi=150)
     plt.close()
@@ -1144,41 +978,21 @@ def loso_regression_kinematics_baseline(
     return r2, r, p
 
 
-
-
-
-# ============================================================================
-# Main Function
-# ============================================================================
-
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
 def main(args):
-    """
-    Main function to run the fine-tuning example.
-    """
     print("=" * 80)
-    print("Fine-tuning gVAE Model - Example Script")
+    print("Fine-tuning gVAE Model - KCF LOSO Script")
     print("=" * 80)
 
-    # Define joint names (update this to match your data)
-    joint_names = [
-        'time',
-        'pelvis_tilt', 'pelvis_list', 'pelvis_rotation',
-        'pelvis_tx', 'pelvis_ty', 'pelvis_tz',
-        'hip_flexion_ips', 'hip_adduction_ips', 'hip_rotation_ips',
-        'knee_angle_ips', 'ankle_angle_ips', 'subtalar_angle_ips',
-        'hip_flexion_contra', 'hip_adduction_contra', 'hip_rotation_contra',
-        'knee_angle_contra', 'ankle_angle_contra', 'subtalar_angle_contra',
-        'lumbar_extension', 'lumbar_bending', 'lumbar_rotation',
-        'arm_add_ips', 'arm_flex_ips', 'arm_rot_ips', 'elbow_flex_ips', 'pro_sup_ips',
-        'arm_add_contra', 'arm_flex_contra', 'arm_rot_contra', 'elbow_flex_contra', 'pro_sup_contra'
-    ]
+    joint_names = JOINT_NAMES
 
-    # Model configuration
-    input_dim = len(joint_names) * 24
+    input_dim = len(joint_names) * TIME_STEPS_PER_STRIDE
     hidden_layers = [256, 128]
     z_dims = 16
 
-    # Step 1: Load pre-trained model and normalization parameters
+    # 1) Load pretrained model
     print("\n[1/6] Loading pre-trained model...")
     model_path = os.path.join("Final_model_VAE", "vae_model_mu16.pth")
     mean_path = os.path.join("Final_model_VAE", "mean_v01.npy")
@@ -1190,14 +1004,13 @@ def main(args):
     pretrained_state = copy.deepcopy(model.state_dict())
     print(f"  Model loaded successfully from {model_path}")
 
-    # Step 2: Load data from folder
+    # 2) Load data
     print(f"\n[2/6] Loading data from {args.data_folder}...")
     patient_data = load_dataset_from_folder(args.data_folder, joint_names)
     print(f"  Loaded {len(patient_data)} subjects")
     for pid, data in patient_data.items():
         print(f"    - {pid}: {data['features'].shape[0]} strides")
 
-    # Combine all strides (for CV over hyperparameters AND final training)
     combined_features, combined_metadata, combined_masks = combine_patient_data(patient_data)
     print(f"\n  Total strides: {combined_features.shape[0]}")
 
@@ -1205,7 +1018,7 @@ def main(args):
     compute_reconstruction_mae(model, combined_features, joint_names)
     compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="pretrained")
 
-    # Step 3: training or loading a fine-tuned model
+    # 3) Either load saved finetuned model or run CV + finetuning
     loaded_finetuned_from_disk = False
     if args.use_saved_finetuned:
         print(f"\n[3/6] Loading existing fine-tuned model from {args.save_path}...")
@@ -1217,16 +1030,14 @@ def main(args):
         loaded_finetuned_from_disk = True
         print("  Loaded fine-tuned weights. Skipping CV and fine-tuning.")
 
-    # Step 3: Hyperparameter CV for VAE fine-tuning
     if not loaded_finetuned_from_disk:
         print("\n[3/6] Running 5-fold CV for VAE fine-tuning hyperparameters...")
         if args.skip_finetuning:
             print("  Skipping fine-tuning and CV (--skip_finetuning flag set)")
-            # fallback defaults if skipping CV; mainly unused when skipping
             best_config = {
-                "alpha": 8,
+                "alpha": 6,
                 "beta": 1,
-                "gamma": 1,
+                "gamma": 0.1,
                 "lr": args.learning_rate,
             }
         else:
@@ -1240,20 +1051,15 @@ def main(args):
                 batch_size=64,
             )
 
-        # Step 4: Fine-tune final model (only if not skipped)
         print("\n[4/6] Fine-tuning final model on ALL strides with best hyperparameters...")
         if args.skip_finetuning:
             print("  Skipping final fine-tuning (--skip_finetuning flag set)")
         else:
-            # Build a dataset / dataloader over ALL strides
             all_features_list = [combined_features]
             all_metadata_df = combined_metadata
             all_masks_list = [combined_masks]
 
             full_dataset = CustomDataset(all_features_list, all_metadata_df, all_masks_list)
-
-            # We use the same loader for train and val here; val is only used for
-            # early stopping inside train_vae_save_best, not for downstream metrics.
             full_loader = DataLoader(
                 full_dataset,
                 batch_size=64,
@@ -1262,14 +1068,12 @@ def main(args):
                 pin_memory=True,
             )
 
-            # reset to pretrained before fine-tuning
             model.load_state_dict(pretrained_state)
-
             set_seed(42)
             model = finetune_model(
                 model,
                 train_loader=full_loader,
-                val_loader=full_loader,  # same data; we're just selecting best epoch
+                val_loader=full_loader,
                 num_epochs=args.num_epochs,
                 learning_rate=best_config["lr"],
                 alpha=best_config["alpha"],
@@ -1279,49 +1083,51 @@ def main(args):
                 plot_loss=True,
             )
     else:
-        # when using a saved fine-tuned model we conceptually "skip" steps 3 & 4
         print("\n[4/6] Using loaded fine-tuned model; fine-tuning step skipped.")
 
-    print("\n[5/6] Evaluating reconstruction error and UMAP diagnostics...")
+    # 5) Evaluate finetuned model diagnostics
+    print("\n[5/6] Evaluating reconstruction error and UMAP diagnostics (finetuned model)...")
     if (not args.skip_finetuning) or loaded_finetuned_from_disk:
         compute_reconstruction_mae(model, combined_features, joint_names)
         compute_umap_diagnostics(model, combined_features, combined_metadata, model_flag="finetuned")
     else:
-        print("  No fine-tuned model in use (pretrained only); skipping 'finetuned' diagnostics.")
+        print("  No fine-tuned model available; skipping 'finetuned' diagnostics.")
 
     if args.skip_loso:
         print("\n[6/6] Skipping LOSO regression (--skip_loso flag set). Exiting.")
         return
 
-    # Step 5: LOSO regression for KCF prediction
+    # 6) LOSO KCF regressions + saving regressors
     print("\n[6/6] Performing LOSO regression for KCF prediction from latent μ...")
+    os.makedirs(args.kcf_reg_dir, exist_ok=True)
 
-    # μ + target + covariate (weight)
     mu_all, y_kcf_all, cov_all, pid_all = extract_mu_values(model, patient_data)
 
-    ...
-
-    # 1) μ-only model
-    r2_latent, r_latent, p_latent = loso_regression(
+    # μ only
+    r2_latent, r_latent, p_latent, mae_latent, mae_latent_std = loso_regression(
         mu_all,
         y_kcf_all,
         pid_all,
         covariates=None,
         title="LOSO KCF prediction from latent μ",
         fig_name="loso_kcf_latent_only.png",
+        save_dir=args.kcf_reg_dir,
+        model_tag="mu_only"
     )
 
-    # 2) μ + covariate (weight)
-    r2_latent_cov, r_latent_cov, p_latent_cov = loso_regression(
+    # μ + weight
+    r2_latent_cov, r_latent_cov, p_latent_cov, mae_latent_cov, mae_latent_cov_std = loso_regression(
         mu_all,
         y_kcf_all,
         pid_all,
-        covariates=cov_all,  # (N, 1) weight
+        covariates=cov_all,
         title="LOSO KCF prediction from latent μ + weight",
         fig_name="loso_kcf_latent_plus_weight.png",
+        save_dir=args.kcf_reg_dir,
+        model_tag="mu_plus_weight"
     )
 
-    # Baseline: raw kinematics (+ weight) → KCF
+    # Baseline: kinematics → KCF (no weight here, but you can add if you want)
     X_kin, y_kcf_base, pid_kcf, w_all = extract_kinematics_and_kcf(
         patient_data,
         target_col="peak_sound_knee_contact_force"
@@ -1331,17 +1137,18 @@ def main(args):
         y_kcf_base,
         pid_kcf,
         covariates=None,
-        title="Baseline LOSO: kinematics + weight → KCF",
-        fig_name="loso_kcf_baseline_with_weight.png",
+        title="Baseline LOSO: kinematics → KCF",
+        fig_name="loso_kcf_baseline.png",
     )
 
     print("\n" + "=" * 80)
-    print("Fine-tuning Complete!")
+    print("Fine-tuning & LOSO KCF Regression Complete!")
     print("=" * 80)
-    print("Final Results (latent μ vs latent μ + weight vs baseline kinematics+weight):")
-    print(f"  Latent μ             : R² = {r2_latent:.4f},      r = {r_latent:.4f},      p = {p_latent:.4g}")
-    print(f"  Latent μ + weight    : R² = {r2_latent_cov:.4f},      r = {r_latent_cov:.4f},      p = {p_latent_cov:.4g}")
-    print(f"  Kinematics           : R² = {r2_base:.4f},      r = {r_base:.4f},      p = {p_base:.4g}")
+    print("Final Results (latent μ vs latent μ + weight vs baseline kinematics):")
+    print(f"  Latent μ             : R² = {r2_latent:.4f}, r = {r_latent:.4f}, MAE = {mae_latent:.4f} ± {mae_latent_std:.4f}")
+    print(f"  Latent μ + weight    : R² = {r2_latent_cov:.4f}, r = {r_latent_cov:.4f}, MAE = {mae_latent_cov:.4f} ± {mae_latent_cov_std:.4f}")
+    print(f"  Kinematics (baseline): R² = {r2_base:.4f}, r = {r_base:.4f}")
+    print(f"KCF regressors saved in: {args.kcf_reg_dir}")
     print("=" * 80)
 
 
@@ -1353,7 +1160,7 @@ if __name__ == "__main__":
         "--data_folder",
         type=str,
         required=True,
-        help="Path to folder containing subject data (with subfolders for each subject)"
+        help="Path to folder containing subject data (subfolders per subject)"
     )
     parser.add_argument(
         "--num_epochs",
@@ -1365,13 +1172,13 @@ if __name__ == "__main__":
         "--learning_rate",
         type=float,
         default=1e-5,
-        help="Base learning rate (only used if --skip_finetuning, otherwise overridden by CV)"
+        help="Base learning rate if skipping finetuning (default: 1e-5)"
     )
     parser.add_argument(
         "--save_path",
         type=str,
         default="finetuned_model.pth",
-        help="Path to save fine-tuned model (default: finetuned_model.pth)"
+        help="Path to save fine-tuned model"
     )
     parser.add_argument(
         "--skip_finetuning",
@@ -1388,7 +1195,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Load an existing fine-tuned model from --save_path and skip CV/fine-tuning",
     )
+    parser.add_argument(
+        "--kcf_reg_dir",
+        type=str,
+        default="finetuning_KCF",
+        help="Directory to save LOSO KCF regressors (default: finetuning_KCF)"
+    )
 
     args = parser.parse_args()
     main(args)
-
