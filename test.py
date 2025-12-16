@@ -563,7 +563,7 @@ print()
 
 # %% Make Dataloaders specifically for surgical effect computation
 # Make dataloaders for surgery
-train_loader_surgery, val_loader_surgery = makeDataset(HOA_datasets, lower_body_angles, batch_size=batch_size)
+train_loader_surgery, val_loader_surgery = makeDataset_noWeighting(HOA_datasets, lower_body_angles, batch_size=batch_size)
 
 # Compute surgical effect using only training data
 surgical_effect, surgical_train_avg_pre, surgical_train_avg_post = uSurgery.compute_surgical_effect(train_loader_surgery)
@@ -1907,7 +1907,7 @@ model.eval()
 for p in model.parameters():
     p.requires_grad = False
 
-train_loader_surgery, val_loader_surgery = makeDataset(HOA_datasets, lower_body_angles, batch_size=batch_size)
+train_loader_surgery, val_loader_surgery = makeDataset_noWeighting(HOA_datasets, lower_body_angles, batch_size=batch_size)
 
 # --- compute mean μ per patient (TRAIN + VAL separately)
 train_mu_pre_mean, train_mu_post_mean, _, _ = uSurgery.compute_surgical_mu_means(train_loader_surgery, model, device)
@@ -1961,11 +1961,6 @@ z_rmse_val_x, z_mae_val_x = uSurgery.eval_ztransistor_decoded(
     unnormalize=False
 )
 
-# print the mean MAE over patients +/- std
-print()
-print("Train decoded MAE (mean over patients):", np.mean(list(z_mae_train_x.values())), "+/-", np.std(list(z_mae_train_x.values())))
-print("Val decoded MAE (mean over patients):",   np.mean(list(z_mae_val_x.values())),   "+/-", np.std(list(z_mae_val_x.values())))
-
 def mean_se(x):
     """
     x can be:
@@ -1993,25 +1988,12 @@ z_train_mean_mae, z_train_se_mae = mean_se(z_mae_train_x)
 z_val_mean_mae,   z_val_se_mae   = mean_se(z_mae_val_x)
 
 print()
-print(f"Average Surgery Train MAE: {surgical_train_mean_mae:.4f} ± {surgical_train_se_mae:.4f}")
-print(f"Average Surgery Validation MAE: {surgical_val_mean_mae:.4f} ± {surgical_val_se_mae:.4f}")
-print()
-print(f"zTransistor Predicted Train MAE: {z_train_mean_mae:.4f} ± {z_train_se_mae:.4f}")
-print(f"zTransistor Predicted Validation MAE: {z_val_mean_mae:.4f} ± {z_val_se_mae:.4f}")
-
-print()
 print("Paired T-Test (MAE): Training")
-df_melted_train, significance_train, stats_train = uSurgery.compute_paired_ttest_muLevel(
-    surgical_train_mae, z_mae_train_x, "MAE",
-    dataset_tag="Training",
-    n_comparisons=2  # training + validation tests (if you want)
-)
+df_melted_train, significance_train, stats_train = uSurgery.compute_paired_ttest_muLevel(surgical_train_mae, z_mae_train_x, "MAE",
+                                     dataset_tag="Training", n_comparisons=2, dispersion="SD")
 
 print("Paired T-Test (MAE): Validation")
-df_melted_val, significance_val, stats_val = uSurgery.compute_paired_ttest_muLevel(
-    surgical_val_mae, z_mae_val_x, "MAE",
-    dataset_tag="Validation",
-    n_comparisons=2,
-    savepath="surgery_validation_ttest.svg"
-)
-print()
+df_melted_val, significance_val, stats_val = uSurgery.compute_paired_ttest_muLevel(surgical_val_mae, z_mae_val_x, "MAE",
+                                        dataset_tag="Validation", n_comparisons=2, dispersion="SD",
+                                        savepath="zTransistor_vs_surgical_muLevel_comparison_Validation.svg")
+

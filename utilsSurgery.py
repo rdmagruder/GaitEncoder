@@ -659,8 +659,6 @@ def compute_surgical_mu_means(data_loader, vae, device, hoa_prefix="HOA"):
     return mu_pre_mean, mu_post_mean, mu_pre_all, mu_post_all
 
 
-import torch.nn.functional as F
-
 def train_ztransistor_on_mu_means(
     zTransistor,
     zOptim,
@@ -802,17 +800,22 @@ def compute_paired_ttest_muLevel(
     distance_metric="MAE",
     dataset_tag="Training",
     savepath=None,
-    n_comparisons=1,          # Bonferroni count
+    n_comparisons=1,
     title="Hip Replacement Outcome Prediction",
     palette=("green", "blue"),
     method_labels=("Average Effect \nof Surgery", "VAE-based \nPrediction"),
-    print_effect_size=True
+    print_effect_size=True,
+    dispersion="SD",  # "SD" (default) or "SE"
 ):
     import numpy as np
     import pandas as pd
     import matplotlib.pyplot as plt
     import seaborn as sns
     from scipy import stats
+
+    dispersion = dispersion.upper()
+    if dispersion not in ("SD", "SE"):
+        raise ValueError("dispersion must be 'SD' or 'SE'")
 
     # --- Pair on intersection of patient IDs ---
     patient_ids = sorted(set(surgical_metric_dict.keys()) & set(z_metric_dict.keys()))
@@ -822,32 +825,48 @@ def compute_paired_ttest_muLevel(
     paired_surgical = np.array([surgical_metric_dict[pid] for pid in patient_ids], dtype=float)
     paired_z = np.array([z_metric_dict[pid] for pid in patient_ids], dtype=float)
 
-    # drop any NaNs in either
+    # Drop any NaNs in either (keeps arrays aligned)
     keep = np.isfinite(paired_surgical) & np.isfinite(paired_z)
     patient_ids = [pid for pid, k in zip(patient_ids, keep) if k]
     paired_surgical = paired_surgical[keep]
     paired_z = paired_z[keep]
 
-    # --- Paired t-test (z vs baseline) ---
-    # (same direction as your old code: ttest_rel(paired_foundational, paired_surgical))
-    t_stat, p_value = stats.ttest_rel(paired_z, paired_surgical)
+    N = len(paired_z)
+    if N < 2:
+        raise ValueError(f"Need at least 2 paired subjects for paired t-test; got N={N}")
 
+    # --- Paired t-test ---
+    t_stat, p_value = stats.ttest_rel(paired_z, paired_surgical)
     corrected_alpha = 0.05 / max(int(n_comparisons), 1)
     significant = (p_value < corrected_alpha)
 
+    # --- helper: mean ± SD or mean ± SE ---
+    def mean_plus_dispersion(x):
+        m = float(np.mean(x))
+        sd = float(np.std(x, ddof=1))
+        if dispersion == "SD":
+            return m, sd
+        else:
+            se = sd / np.sqrt(len(x))
+            return m, se
+
+    mean_s, disp_s = mean_plus_dispersion(paired_surgical)
+    mean_z, disp_z = mean_plus_dispersion(paired_z)
+
     # --- Effect size: Cohen's d for paired samples ---
-    # d = mean(diff) / std(diff)
     d_paired = None
     if print_effect_size:
         diff = paired_z - paired_surgical
-        sd = np.std(diff, ddof=1)
-        d_paired = (np.mean(diff) / sd) if sd > 0 else np.nan
+        sd_diff = float(np.std(diff, ddof=1))
+        d_paired = (float(np.mean(diff)) / sd_diff) if sd_diff > 0 else np.nan
 
+    # --- Print summary ---
+    pm = "±"
     print(f"\n[{dataset_tag}] Paired t-test (zTransistor vs Average Surgery) on {distance_metric}")
-    print(f"N = {len(paired_z)} | t = {t_stat:.4f} | p = {p_value:.4g} | Bonferroni alpha = {corrected_alpha:.4g}")
-    print(f"Mean({distance_metric}) Average Surgery = {np.mean(paired_surgical):.4f}")
-    print(f"Mean({distance_metric}) zTransistor     = {np.mean(paired_z):.4f}")
-    print(f"Mean diff (z - avg) = {np.mean(paired_z - paired_surgical):.4f}")
+    print(f"N = {N} | t = {t_stat:.4f} | p = {p_value:.4g} | Bonferroni alpha = {corrected_alpha:.4g}")
+    print(f"{method_labels[0]}: {mean_s:.4f} {pm} {disp_s:.4f} ({dispersion})")
+    print(f"{method_labels[1]}: {mean_z:.4f} {pm} {disp_z:.4f} ({dispersion})")
+    print(f"Mean diff (z - avg) = {float(np.mean(paired_z - paired_surgical)):.4f}")
     if print_effect_size:
         print(f"Cohen's d (paired; z-avg) = {d_paired:.4f}")
 
@@ -867,7 +886,7 @@ def compute_paired_ttest_muLevel(
     summary["SE"] = summary["std"] / np.sqrt(summary["count"])
     scaled_widths = dict(zip(summary["Method"], 0.4 * summary["SE"]))
 
-    # mean ± std bar/line glyphs
+    # mean ± std glyphs (kept as-is for the visual; change if you want mean±SE bars instead)
     for _, row in summary.iterrows():
         method = row["Method"]
         width = scaled_widths[method]
@@ -882,7 +901,8 @@ def compute_paired_ttest_muLevel(
         jitter=0.1, alpha=1, hue="Method",
         palette=list(palette), dodge=False, ax=ax1
     )
-    ax1.legend_.remove() if ax1.legend_ else None
+    if ax1.legend_:
+        ax1.legend_.remove()
 
     ax1.set_title(title, fontsize=24)
     ax1.set_ylabel(f"Kinematic {distance_metric} (°)", fontsize=24)
@@ -901,6 +921,9 @@ def compute_paired_ttest_muLevel(
     ax1.spines['right'].set_visible(False)
     ax1.tick_params(axis='y', labelsize=20)
     ax1.tick_params(axis='x', labelsize=24)
+    ax1.yaxis.set_ticks_position('left')
+    ax1.tick_params(axis='y', which='both', left=True, labelleft=True)
+    ax1.set_yticks(ax1.get_yticks())  # force redraw
 
     plt.tight_layout()
     if savepath:
