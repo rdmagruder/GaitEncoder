@@ -121,6 +121,148 @@ def train_vae_save_best(vae, optimizer, train_loader, val_loader, device, numJoi
 
     return train_losses, val_losses, loss_dict
 
+
+def train_vae_save_best_2head(vae, optimizer, train_loader, val_loader, device,
+                        numJoints, time_steps, num_epochs, scale_cache, save_path,
+                        label_key='gait_speed', aux_label_key=None):
+    best_val_loss = np.inf
+    epoch_saved = 0
+    best_model = None
+    start_time = time.perf_counter()
+    train_losses, val_losses = [], []
+    recon_losses, kl_losses, main_losses, damp_losses = [], [], [], []
+
+    for epoch in range(num_epochs):
+        vae.train()
+        train_loss = 0
+        for batch in train_loader:
+            data_train, metadata, mask = (
+                batch['features'].float().to(device),
+                batch['metadata'],
+                batch['mask'].to(device)
+            )
+
+            # Main label (KCF here)
+            target_main = torch.tensor(
+                [m[label_key] for m in metadata],
+                dtype=torch.float32, device=device
+            )
+
+            # Aux label (dampening) if requested
+            if aux_label_key is not None:
+                target_aux = torch.tensor(
+                    [m[aux_label_key] for m in metadata],
+                    dtype=torch.float32, device=device
+                )
+            else:
+                target_aux = None
+
+            optimizer.zero_grad()
+
+            # Model forward
+            outputs = vae(data_train)
+            if aux_label_key is not None:
+                x_recon, z, mu, log_var, pred_main, pred_damp = outputs
+            else:
+                x_recon, z, mu, log_var, pred_main = outputs
+                pred_damp = None
+
+            loss, _ = uModels.loss_function_2head(
+                x_recon, data_train, mu, log_var,
+                pred_main, target_main,
+                pred_damp, target_aux,
+                mask, scale_cache
+            )
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item()
+
+        train_losses.append(train_loss / len(train_loader))
+
+        # --- Validation ---
+        vae.eval()
+        val_loss = 0
+        recon_loss = 0
+        kl_loss = 0
+        main_loss = 0
+        damp_loss = 0
+
+        with torch.no_grad():
+            for batch in val_loader:
+                data_val, metadata_val, mask_val = (
+                    batch['features'].float().to(device),
+                    batch['metadata'],
+                    batch['mask'].to(device)
+                )
+
+                target_main_val = torch.tensor(
+                    [m[label_key] for m in metadata_val],
+                    dtype=torch.float32, device=device
+                )
+
+                if aux_label_key is not None:
+                    target_aux_val = torch.tensor(
+                        [m[aux_label_key] for m in metadata_val],
+                        dtype=torch.float32, device=device
+                    )
+                else:
+                    target_aux_val = None
+
+                outputs = vae(data_val, use_reparam=False)
+                if aux_label_key is not None:
+                    x_recon, z, mu, log_var, pred_main_val, pred_damp_val = outputs
+                else:
+                    x_recon, z, mu, log_var, pred_main_val = outputs
+                    pred_damp_val = None
+
+                loss, loss_cache_val = uModels.loss_function_2head(
+                    x_recon, data_val, mu, log_var,
+                    pred_main_val, target_main_val,
+                    pred_damp_val, target_aux_val,
+                    mask_val, scale_cache
+                )
+
+                val_loss += loss.item()
+                recon_loss += loss_cache_val[0].item()
+                kl_loss += loss_cache_val[1].item()
+                main_loss += loss_cache_val[2].item()
+                damp_loss += loss_cache_val[3].item()
+
+            val_losses.append(val_loss / len(val_loader))
+            recon_losses.append(recon_loss / len(val_loader))
+            kl_losses.append(kl_loss / len(val_loader))
+            main_losses.append(main_loss / len(val_loader))
+            damp_losses.append(damp_loss / len(val_loader))
+
+        if (epoch+1) % 5 == 0:
+            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Val Loss: {val_losses[-1]:.4f}")
+        if val_losses[-1] < best_val_loss:
+            best_val_loss = val_losses[-1]
+            best_model = vae.state_dict()
+            torch.save(best_model, save_path)
+            epoch_saved = epoch + 1
+        # if it has been >30 epochs since the last best model was saved, break
+        if epoch - epoch_saved > 30:
+            print("No improvement in validation loss for 30 epochs. Stopping training.")
+            break
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # save recon, kl and gs losses in loss_cache
+    loss_dict = {
+        'recon_loss': recon_losses,
+        'kl_loss': kl_losses,
+        'main_reg_loss': main_losses,   # KCF
+        'damp_reg_loss': damp_losses,   # prepost
+    }
+
+    end_time = time.perf_counter()
+    print(f"Training completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
+
+    return train_losses, val_losses, loss_dict
+
+
 def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1, use_class_loss=False, class_mapping=None, early_stop=False):
     for param in vae.parameters():
         param.requires_grad = False
@@ -845,22 +987,134 @@ def get_mu_values(vae, data_loader, device, condition=None, prepost=None):
 
         for i in range(len(metadata)):
             tags = metadata[i]['subjectTags']  # e.g., ['healthy']
-            if condition is None or condition in tags:
-                mu_values.append(mu[i].cpu().numpy())
+
             tags_prepost = metadata[i]['prepost']  # e.g., 'on'
-            if prepost is None or prepost == tags_prepost:
+            if (condition is None or condition in tags) and (prepost is None or prepost == tags_prepost):
                 mu_values.append(mu[i].cpu().numpy())
     return np.array(mu_values)
 
-def get_gait_speeds(data_loader, condition=None, prepost=None):
-    gait_speeds = []
+def agematched_mu_values(vae, data_loader, device):
+    vae.eval()
+    agematched_mu_values = []
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 >= metadata[i]['age'] >= 55:
+                agematched_mu_values.append(mu[i].cpu().numpy())
+
+    return np.array(agematched_mu_values)
+
+def get_patient_mean_distances(vae, data_loader, device, healthy_mus, condition=None, prepost=None, agg="median"):
+    vae.eval()
+    dmu_by_pid = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            tags = metadata[i]['subjectTags']      # e.g., ['healthy']
+            tags_prepost = metadata[i]['prepost']  # e.g., 'on'
+
+            if (condition is None or condition in tags) and (prepost is None or prepost == tags_prepost):
+                pid = metadata[i]['patientId']
+                mu_i = mu[i].cpu().numpy()
+                d = get_normalized_mahalanobis_distance(mu_i, healthy_mus)
+                dmu_by_pid[pid].append(float(d))
+
+    patient_distances = []
+    for pid, ds in dmu_by_pid.items():
+        ds = np.asarray(ds, dtype=float)
+        if agg == "mean":
+            patient_distances.append(ds.mean())
+        else:  # median (default)
+            patient_distances.append(np.median(ds))
+
+    return np.array(patient_distances)
+
+def get_patient_mean_distances_agematched(vae, data_loader, device, healthy_mus, agg="median"):
+    vae.eval()
+    dmu_by_pid = defaultdict(list)
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 >= metadata[i]['age'] >= 55:
+                pid = metadata[i]['patientId']
+                mu_i = mu[i].cpu().numpy()
+                d = get_normalized_mahalanobis_distance(mu_i, healthy_mus)
+                dmu_by_pid[pid].append(float(d))
+
+    patient_distances = []
+    for pid, ds in dmu_by_pid.items():
+        ds = np.asarray(ds, dtype=float)
+        if agg == "mean":
+            patient_distances.append(ds.mean())
+        else:  # median (default)
+            patient_distances.append(np.median(ds))
+
+    return np.array(patient_distances)
+
+def get_gait_speeds(data_loader, condition=None, prepost=None, agg="mean"):
+    gait_speeds_by_pid = defaultdict(list)
+
     for batch in data_loader:
         metadata = batch['metadata']
         for i in range(len(metadata)):
-            tags = metadata[i]['subjectTags']  # e.g., ['healthy']
+            tags = metadata[i]['subjectTags']      # e.g., ['healthy']
             tags_prepost = metadata[i]['prepost']  # e.g., 'on'
-            if (condition is None or condition in tags) and (prepost is None or prepost == tags_prepost):
-                gait_speeds.append(metadata[i]['gait_speed'])
+
+            if (condition is None or condition in tags) and \
+               (prepost is None or prepost == tags_prepost):
+
+                pid = metadata[i]['patientId']
+                gait_speeds_by_pid[pid].append(metadata[i]['gait_speed'])
+
+    gait_speeds = []
+    for pid, speeds in gait_speeds_by_pid.items():
+        speeds = np.asarray(speeds, dtype=float)
+        if agg == "median":
+            gait_speeds.append(np.median(speeds))
+        else:  # default to mean
+            gait_speeds.append(np.mean(speeds))
+
+    return np.array(gait_speeds)
+
+def get_agematched_gait_speeds(data_loader, agg="mean"):
+    gait_speeds_by_pid = defaultdict(list)
+
+    for batch in data_loader:
+        metadata = batch['metadata']
+        for i in range(len(metadata)):
+            if (
+                metadata[i]['subjectTags'] == '[\'healthy\']'
+                and 65 >= metadata[i]['age'] >= 55
+            ):
+                pid = metadata[i]['patientId']
+                gait_speeds_by_pid[pid].append(metadata[i]['gait_speed'])
+
+    gait_speeds = []
+    for pid, speeds in gait_speeds_by_pid.items():
+        speeds = np.asarray(speeds, dtype=float)
+        if agg == "median":
+            gait_speeds.append(np.median(speeds))
+        else:  # default to mean
+            gait_speeds.append(np.mean(speeds))
+
     return np.array(gait_speeds)
 
 
