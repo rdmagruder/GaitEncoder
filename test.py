@@ -526,6 +526,40 @@ plt.tight_layout()
 plt.savefig("DMU_KDE_plot.svg", format='svg', dpi=300)
 plt.show()
 
+## a little bit of analysis: print unimpaired training DMU at 50, 75 and 95 percentiles
+training_patient_distances = uTraining.get_patient_mean_distances(
+    model, train_loader_healthy_noWeighting, device,
+    healthy_mus, condition="healthy", prepost=None, agg="median"
+)
+
+print()
+print(f"DMU P50 (unimpaired training, patient-level): {np.percentile(training_patient_distances, 50):.2f}")
+print(f"DMU P25 (unimpaired training, patient-level): {np.percentile(training_patient_distances, 25):.2f}")
+print(f"DMU P5  (unimpaired training, patient-level): {np.percentile(training_patient_distances, 5):.2f}")
+
+## and doing the same for unimpaired training gait speeds
+training_gait_speeds = uTraining.get_gait_speeds(train_loader_healthy_noWeighting)
+print(f"50th percentile Gait Speed (unimpaired training): {np.percentile(training_gait_speeds, 50):.2f} m/s")
+print(f"75th percentile Gait Speed (unimpaired training): {np.percentile(training_gait_speeds, 75):.2f} m/s")
+print(f"95th percentile Gait Speed (unimpaired training): {np.percentile(training_gait_speeds, 95):.2f} m/s")
+print()
+
+#both again, but this time use agematched_mu_values
+age_patient_distances = uTraining.get_patient_mean_distances_agematched(
+    model, train_loader_healthy_noWeighting, device,
+    healthy_mus, agg="median"
+)
+
+print(f"DMU P50 (age-matched unimpaired, patient-level): {np.percentile(age_patient_distances, 50):.2f}")
+print(f"DMU P25 (age-matched unimpaired, patient-level): {np.percentile(age_patient_distances, 25):.2f}")
+print(f"DMU P5  (age-matched unimpaired, patient-level): {np.percentile(age_patient_distances, 5):.2f}")
+
+age_matched_gait_speeds = uTraining.get_agematched_gait_speeds(train_loader_healthy_noWeighting)
+print(f"50th percentile Gait Speed (age-matched unimpaired): {np.percentile(age_matched_gait_speeds, 50):.2f} m/s")
+print(f"75th percentile Gait Speed (age-matched unimpaired): {np.percentile(age_matched_gait_speeds, 75):.2f} m/s")
+print(f"95th percentile Gait Speed (age-matched unimpaired): {np.percentile(age_matched_gait_speeds, 95):.2f} m/s")
+print()
+
 
 # %% Make Dataloaders specifically for surgical effect computation
 # Make dataloaders for surgery
@@ -1054,6 +1088,54 @@ plt.legend(
 )
 plt.savefig("Healthy_DM_SVM_Classification.svg", format="svg", bbox_inches="tight", dpi=300)
 plt.show()
+
+# %% training on all data for healthy vs DM
+final_save_path = "NM_finetune_Healthy_DM_FINAL.pth"
+
+vae_final, (train_eval_loader_final, val_eval_loader_final) = uNM.finetune_final_model_all_data(
+    dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]],
+    joint_names=all_angles,
+    vae=model,
+    classifier=classifier_DM,
+    device=device,
+    numJoints=numJoints,
+    time_steps=time_steps,
+    num_epochs=64,
+    scale_cache=scale_cache,
+    save_path=final_save_path,
+    batch_size=batch_size,
+    delta=8,
+    use_class_loss=False,
+    class_mapping=class_mapping,
+)
+
+# print the reconstruction MAE for loader_DM
+# # train_MAE_NM, val_MAE_NM = uTraining.print_joint_reconstruction_mae_list(model, loader_NM, loader_NM, device, all_angles, analysis_angles)
+MAE_DM_pretrained, _ = uTraining.print_joint_reconstruction_mae_list(model, loader_DM, loader_DM, device, all_angles, analysis_angles)
+MAE_DM_finetuned, _ = uTraining.print_joint_reconstruction_mae_list(vae_final, loader_DM, loader_DM, device, all_angles, analysis_angles)
+
+
+healthy_mus, FSHD_mus, DM_mus = uNM.get_NM_mu_strides(
+    vae_final, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path
+)
+
+ALL_healthy_mu_ft = uTraining.healthy_mu_values(
+    vae_final, train_loader_healthy_noWeighting, device
+)
+healthy_distance_avg = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, healthy_mus)
+DM_distance_avg      = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, DM_mus)
+
+# If you don’t care about FSHD, pass None or an empty array (see next section)
+FSHD_distance_avg    = None
+
+fig = uNM.plot_DM_vs_metric(
+    healthy_distance_avg,
+    DM_distance_avg,
+    NM_file_path,
+    metric="Deviation from Mean Unimpaired"
+)
+fig.savefig("DMU_VAE_fine_tuned.svg", format="svg", bbox_inches="tight")
+
 
 # from sklearn.model_selection import StratifiedKFold
 # from sklearn.svm import SVC
@@ -1770,7 +1852,7 @@ uPD.plot_updrs_iii_on_off_both(PD_dict_avg_seperate_v2)
 
 # These are the actual results by predicting UPDRS scores
 uPD.plot_LOSO_distance_vs_updrs(PD_dict_avg_seperate_v2)
-uPD.olr_classification_DMU(PD_dict_avg_seperate_v2)
+# uPD.olr_classification_DMU(PD_dict_avg_seperate_v2)
 
 PD_mu_dict = uPD.add_metadata_to_mu_dict(prepost_mu_strides, parkinsons_metadata_path)
 
@@ -1819,3 +1901,117 @@ uNM.plot_DM_vs_metric_and_accuracies(
 )
 
 uPD.plot_updrs_bar_and_loso_regression(PD_mu_dict)
+
+# %% Surgical zTransistor Training + Evaluation redo
+model.eval()
+for p in model.parameters():
+    p.requires_grad = False
+
+train_loader_surgery, val_loader_surgery = makeDataset(HOA_datasets, lower_body_angles, batch_size=batch_size)
+
+# --- compute mean μ per patient (TRAIN + VAL separately)
+train_mu_pre_mean, train_mu_post_mean, _, _ = uSurgery.compute_surgical_mu_means(train_loader_surgery, model, device)
+val_mu_pre_mean,   val_mu_post_mean,   _, _ = uSurgery.compute_surgical_mu_means(val_loader_surgery,   model, device)
+
+# --- define + train zTransistor
+zTransistor_path = r"Final_zTransistor_muLevel.pth"
+zTransistor = uModels.Z_to_Zprime(z_dims, hidden_layers=surgical_hidden_layers, dropout=0.1).to(device)
+zTransistor_optimizer = torch.optim.Adam(zTransistor.parameters(), lr=1e-3)
+
+if os.path.exists(zTransistor_path):
+    zTransistor.load_state_dict(torch.load(zTransistor_path, weights_only=True))
+    zTransistor.eval()
+    print("Loaded zTransistor model")
+else:
+    zTransistor = uSurgery.train_ztransistor_on_mu_means(
+        zTransistor,
+        zTransistor_optimizer,
+        train_mu_pre_mean,
+        train_mu_post_mean,
+        device,
+        epochs=zTrans_epochs,
+        verbose=True
+    )
+    zTransistor.eval()
+    torch.save(zTransistor.state_dict(), zTransistor_path)
+
+# --- latent-space eval
+z_rmse_train_lat, z_mae_train_lat = uSurgery.eval_ztransistor_latent(zTransistor, train_mu_pre_mean, train_mu_post_mean, device)
+z_rmse_val_lat,   z_mae_val_lat   = uSurgery.eval_ztransistor_latent(zTransistor, val_mu_pre_mean,   val_mu_post_mean,   device)
+
+print("Train latent MAE (mean over patients):", np.mean(list(z_mae_train_lat.values())))
+print("Val latent MAE (mean over patients):",   np.mean(list(z_mae_val_lat.values())))
+
+# --- optional decoded eval against mean post kinematics
+train_x_pre_mean, train_x_post_mean = uSurgery.compute_surgical_x_means(train_loader_surgery, device)
+val_x_pre_mean,   val_x_post_mean   = uSurgery.compute_surgical_x_means(val_loader_surgery,   device)
+
+z_rmse_train_x, z_mae_train_x = uSurgery.eval_ztransistor_decoded(
+    zTransistor, model,
+    train_mu_pre_mean,
+    train_x_post_mean,
+    device,
+    unnormalize=False  # likely correct if loader outputs normalized
+)
+z_rmse_val_x, z_mae_val_x = uSurgery.eval_ztransistor_decoded(
+    zTransistor, model,
+    val_mu_pre_mean,
+    val_x_post_mean,
+    device,
+    unnormalize=False
+)
+
+# print the mean MAE over patients +/- std
+print()
+print("Train decoded MAE (mean over patients):", np.mean(list(z_mae_train_x.values())), "+/-", np.std(list(z_mae_train_x.values())))
+print("Val decoded MAE (mean over patients):",   np.mean(list(z_mae_val_x.values())),   "+/-", np.std(list(z_mae_val_x.values())))
+
+def mean_se(x):
+    """
+    x can be:
+      - dict of pid -> value
+      - list/np array of values
+    Returns: mean, SE
+    """
+    if isinstance(x, dict):
+        vals = np.array(list(x.values()), dtype=float)
+    else:
+        vals = np.array(x, dtype=float)
+
+    vals = vals[np.isfinite(vals)]
+    if len(vals) == 0:
+        return np.nan, np.nan
+
+    mean = float(np.mean(vals))
+    se = float(np.std(vals, ddof=1) / np.sqrt(len(vals))) if len(vals) > 1 else 0.0
+    return mean, se
+
+surgical_train_mean_mae, surgical_train_se_mae = mean_se(surgical_train_mae)
+surgical_val_mean_mae,   surgical_val_se_mae   = mean_se(surgical_val_mae)
+
+z_train_mean_mae, z_train_se_mae = mean_se(z_mae_train_x)
+z_val_mean_mae,   z_val_se_mae   = mean_se(z_mae_val_x)
+
+print()
+print(f"Average Surgery Train MAE: {surgical_train_mean_mae:.4f} ± {surgical_train_se_mae:.4f}")
+print(f"Average Surgery Validation MAE: {surgical_val_mean_mae:.4f} ± {surgical_val_se_mae:.4f}")
+print()
+print(f"zTransistor Predicted Train MAE: {z_train_mean_mae:.4f} ± {z_train_se_mae:.4f}")
+print(f"zTransistor Predicted Validation MAE: {z_val_mean_mae:.4f} ± {z_val_se_mae:.4f}")
+
+print()
+print("Paired T-Test (MAE): Training")
+df_melted_train, significance_train, stats_train = uSurgery.compute_paired_ttest_muLevel(
+    surgical_train_mae, z_mae_train_x, "MAE",
+    dataset_tag="Training",
+    n_comparisons=2  # training + validation tests (if you want)
+)
+
+print("Paired T-Test (MAE): Validation")
+df_melted_val, significance_val, stats_val = uSurgery.compute_paired_ttest_muLevel(
+    surgical_val_mae, z_mae_val_x, "MAE",
+    dataset_tag="Validation",
+    n_comparisons=2,
+    savepath="surgery_validation_ttest.svg"
+)
+print()

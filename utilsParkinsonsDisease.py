@@ -25,6 +25,8 @@ import os
 import copy
 from statsmodels.miscmodels.ordinal_model import OrderedModel
 import re
+from statsmodels.stats.multitest import multipletests
+
 
 
 # Get mu values (latent space representations) and pre/post labels
@@ -861,17 +863,15 @@ def plot_LOSO_distance_vs_updrs(patient_dict, title="LOSO: Distance to Healthy v
         "UPDRS-III - walking"
     ]
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    axes = axes.flatten()
-
-    for i, category in enumerate(updrs_categories):
+    # ---- compute r,p per category first (so we can FDR across the 4 tests)
+    results = {}  # category -> dict(r=..., p=..., n=...)
+    for category in updrs_categories:
         y_true_all = []
         y_pred_all = []
 
         for pid in df["subject"].unique():
             df_train = df[df["subject"] != pid]
             df_test = df[df["subject"] == pid]
-
             if df_test.empty:
                 continue
 
@@ -887,20 +887,71 @@ def plot_LOSO_distance_vs_updrs(patient_dict, title="LOSO: Distance to Healthy v
             y_true_all.extend(y_test)
             y_pred_all.extend(y_pred)
 
-        y_true_all = np.array(y_true_all)
-        y_pred_all = np.array(y_pred_all)
+        y_true_all = np.array(y_true_all, dtype=float)
+        y_pred_all = np.array(y_pred_all, dtype=float)
 
-        r, p = pearsonr(y_true_all, y_pred_all)
+        # guard (pearsonr needs at least 2 points and non-constant input)
+        if len(y_true_all) < 2 or np.std(y_true_all) == 0 or np.std(y_pred_all) == 0:
+            r, p = np.nan, np.nan
+        else:
+            r, p = pearsonr(y_true_all, y_pred_all)
 
-        sns.regplot(x=y_true_all, y=y_pred_all, ax=axes[i],
-                    scatter_kws={"s": 50}, line_kws={"color": "green"})
+        results[category] = {
+            "r": r,
+            "p": p,
+            "n": len(y_true_all),
+            "y_true": y_true_all,
+            "y_pred": y_pred_all
+        }
+
+    # ---- FDR across the 4 categories within this function
+    p_raw = np.array([results[c]["p"] for c in updrs_categories], dtype=float)
+    valid = np.isfinite(p_raw)
+    p_fdr = np.full_like(p_raw, np.nan, dtype=float)
+
+    if valid.sum() > 0:
+        _, p_adj, _, _ = multipletests(p_raw[valid], alpha=0.05, method="fdr_bh")
+        p_fdr[valid] = p_adj
+
+    # attach adjusted p-values back
+    for c, p_adj in zip(updrs_categories, p_fdr):
+        results[c]["p_fdr"] = p_adj
+
+    # ---- print summary
+    print("\nLOSO (Distance→UPDRS): Pearson r between true and predicted (aggregated over folds)")
+    for c in updrs_categories:
+        r = results[c]["r"]
+        p = results[c]["p"]
+        pf = results[c]["p_fdr"]
+        n = results[c]["n"]
+        print(f"  {c:18s}: r = {r: .3f}, p = {p: .4g}, p_FDR = {pf: .4g}, n = {n}")
+
+    # ---- plot
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, category in enumerate(updrs_categories):
+        y_true_all = results[category]["y_true"]
+        y_pred_all = results[category]["y_pred"]
+        r = results[category]["r"]
+        p = results[category]["p"]
+        p_adj = results[category]["p_fdr"]
+
+        sns.regplot(
+            x=y_true_all, y=y_pred_all, ax=axes[i],
+            scatter_kws={"s": 50}, line_kws={"color": "green"}
+        )
         axes[i].set_xlabel(f"True {category}")
         axes[i].set_ylabel("Predicted")
-        axes[i].set_title(f"{category} LOSO Regression\nr = {r:.2f}, p = {p:.3f}")
+        axes[i].set_title(
+            f"{category} LOSO Regression\n"
+            f"r = {r:.2f}, p = {p:.3f}, p_FDR = {p_adj:.3f}"
+        )
 
     plt.suptitle(title, fontsize=16, weight="bold")
     plt.tight_layout(rect=[0, 0, 1, 0.97])
     plt.show()
+
 
 def regress_mu_to_updrs_multivariate_LOSO(patient_dict, title="LOSO: Multivariate Regression μ → UPDRS"):
     # set random seeds for reproducibility
@@ -927,6 +978,7 @@ def regress_mu_to_updrs_multivariate_LOSO(patient_dict, title="LOSO: Multivariat
         })
 
     df = pd.DataFrame(records).dropna()
+
     mu_dim = len(df["mu"][0])
     mu_cols = [f"mu_{i}" for i in range(mu_dim)]
     mu_df = pd.DataFrame(df["mu"].tolist(), columns=mu_cols)
@@ -934,17 +986,15 @@ def regress_mu_to_updrs_multivariate_LOSO(patient_dict, title="LOSO: Multivariat
 
     updrs_targets = ["UPDRS-II", "UPDRS-III", "UPDRS-II - walking", "UPDRS-III - walking"]
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    axes = axes.flatten()
-
-    for i, target in enumerate(updrs_targets):
+    # ---- compute r,p per target first (so we can FDR across the 4 tests)
+    results = {}  # target -> dict(r=..., p=..., n=...)
+    for target in updrs_targets:
         y_true_all = []
         y_pred_all = []
 
         for pid in df["subject"].unique():
             df_train = df[df["subject"] != pid]
             df_test = df[df["subject"] == pid]
-
             if df_test.empty:
                 continue
 
@@ -960,19 +1010,69 @@ def regress_mu_to_updrs_multivariate_LOSO(patient_dict, title="LOSO: Multivariat
             y_true_all.extend(y_test)
             y_pred_all.extend(y_pred)
 
-        y_true_all = np.array(y_true_all)
-        y_pred_all = np.array(y_pred_all)
+        y_true_all = np.array(y_true_all, dtype=float)
+        y_pred_all = np.array(y_pred_all, dtype=float)
 
-        r, p = pearsonr(y_true_all, y_pred_all)
+        if len(y_true_all) < 2 or np.std(y_true_all) == 0 or np.std(y_pred_all) == 0:
+            r, p = np.nan, np.nan
+        else:
+            r, p = pearsonr(y_true_all, y_pred_all)
 
-        sns.regplot(x=y_true_all, y=y_pred_all, ax=axes[i], scatter_kws={"s": 50}, line_kws={"color": "green"})
+        results[target] = {
+            "r": r,
+            "p": p,
+            "n": len(y_true_all),
+            "y_true": y_true_all,
+            "y_pred": y_pred_all
+        }
+
+    # ---- FDR across the 4 targets within this function
+    p_raw = np.array([results[t]["p"] for t in updrs_targets], dtype=float)
+    valid = np.isfinite(p_raw)
+    p_fdr = np.full_like(p_raw, np.nan, dtype=float)
+
+    if valid.sum() > 0:
+        _, p_adj, _, _ = multipletests(p_raw[valid], alpha=0.05, method="fdr_bh")
+        p_fdr[valid] = p_adj
+
+    for t, p_adj in zip(updrs_targets, p_fdr):
+        results[t]["p_fdr"] = p_adj
+
+    # ---- print summary
+    print("\nLOSO (μ→UPDRS): Pearson r between true and predicted (aggregated over folds)")
+    for t in updrs_targets:
+        r = results[t]["r"]
+        p = results[t]["p"]
+        pf = results[t]["p_fdr"]
+        n = results[t]["n"]
+        print(f"  {t:18s}: r = {r: .3f}, p = {p: .4g}, p_FDR = {pf: .4g}, n = {n}")
+
+    # ---- plot
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+    axes = axes.flatten()
+
+    for i, target in enumerate(updrs_targets):
+        y_true_all = results[target]["y_true"]
+        y_pred_all = results[target]["y_pred"]
+        r = results[target]["r"]
+        p = results[target]["p"]
+        p_adj = results[target]["p_fdr"]
+
+        sns.regplot(
+            x=y_true_all, y=y_pred_all, ax=axes[i],
+            scatter_kws={"s": 50}, line_kws={"color": "green"}
+        )
         axes[i].set_xlabel(f"True {target}")
         axes[i].set_ylabel(f"Predicted {target}")
-        axes[i].set_title(f"{target} LOSO Regression\nr = {r:.2f}, p = {p:.3f}")
+        axes[i].set_title(
+            f"{target} LOSO Regression\n"
+            f"r = {r:.2f}, p = {p:.3f}, p_FDR = {p_adj:.3f}"
+        )
 
     plt.suptitle(title, fontsize=18, weight="bold")
     plt.tight_layout(rect=[0, 0, 1, 0.97])
     plt.show()
+
 
 def get_prepost_gait_speeds(data_loader, device):
     """

@@ -265,11 +265,15 @@ def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, me
     print("Healthy vs FSHD:")
     print(f"t-value: {t_stat_healthy_FSHD:.4f}, p-value: {p_val_healthy_FSHD:.4f}")
     print("Significant:", p_val_healthy_FSHD < 0.05)
+    # Effect size (Cohen's d)
+    print("Effect size (Cohen's d):" + f" {(healthy_values.mean() - FSHD_values.mean()) / np.sqrt(((healthy_values.std() ** 2) + (FSHD_values.std() ** 2)) / 2):.4f}")
+
     # Healthy vs DM
     t_stat_healthy_DM, p_val_healthy_DM = stats.ttest_ind(healthy_values, DM_values, alternative=alternative)
     print("Healthy vs DM:")
     print(f"t-value: {t_stat_healthy_DM:.4f}, p-value: {p_val_healthy_DM:.4f}")
     print("Significant:", p_val_healthy_DM < 0.05)
+    print("Effect size (Cohen's d):" + f" {(healthy_values.mean() - DM_values.mean()) / np.sqrt(((healthy_values.std() ** 2) + (DM_values.std() ** 2)) / 2):.4f}")
 
     # Add significance bars
     y_max = df_melted[metric].max()
@@ -320,7 +324,7 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
         ax.plot([x - .15, x + .15], [y, y], color='black', linewidth=3)
 
     # Strip plot
-    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=0.6, hue="Condition",
+    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=1, hue="Condition",
                   palette=["#43d1ad", "#b4656f"], ax=ax, dodge=False, order=condition_order)
 
     if metric == "Deviation from Mean Unimpaired":
@@ -353,8 +357,12 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
     # Healthy vs DM
     t_stat_healthy_DM, p_val_healthy_DM = stats.ttest_ind(healthy_values, DM_values, alternative=alternative)
     print("Healthy vs DM:")
+    print(f"Statistics for {metric}:")
+    print(f"Healthy: {summary.loc[0, 'mean']:.2f} +/- {summary.loc[0, 'SE']:.2f}")
+    print(f"DM: {summary.loc[1, 'mean']:.2f} +/- {summary.loc[1, 'SE']:.2f}")
     print(f"t-value: {t_stat_healthy_DM:.4f}, p-value: {p_val_healthy_DM:.4f}")
     print("Significant:", p_val_healthy_DM < 0.05)
+    print("Effect size (Cohen's d):" + f" {(healthy_values.mean() - DM_values.mean()) / np.sqrt(((healthy_values.std() ** 2) + (DM_values.std() ** 2)) / 2):.4f}")
 
     # Add significance bars
     y_max = df_melted[metric].max()
@@ -435,7 +443,7 @@ def plot_TFT_vs_distances(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv
 
     # Annotate
     ax.annotate(f"r = {r:.2f}\np = {p:.3f}", xy=(0.05, 0.85), xycoords="axes fraction",
-                fontsize=12, bbox=dict(facecolor="white", alpha=0.6))
+                fontsize=12, bbox=dict(facecolor="white", alpha=1))
 
     # Labels and formatting
     ax.set_title(title)
@@ -889,7 +897,7 @@ def plot_DM_vs_metric_and_accuracies(healthy_dict, DM_dict, path_to_metadata_csv
         ax1.plot([x, x], [row["mean"] - row["std"], row["mean"] + row["std"]], color='black', linewidth=2)
         ax1.plot([x - 0.1, x + 0.1], [row["mean"], row["mean"]], color='black', linewidth=2)
 
-    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=0.6,
+    sns.stripplot(x="Condition", y=metric, data=df_melted, jitter=0.1, alpha=1,
                   hue="Condition", palette=["#2892D7", "#2892D7"], ax=ax1, dodge=False, order=condition_order)
 
     ax1.set_ylabel(metric, fontsize=8)
@@ -1140,3 +1148,69 @@ def run_finetune_and_svm_on_mu_withDMU(subject_dicts, label_map, class_names,
         acc = report['accuracy'] if report else np.nan
         f1_weighted = report['weighted avg']['f1-score'] if report else np.nan
         return acc, f1_weighted, healthy_distance_avg, DM_distance_avg
+
+def finetune_final_model_all_data(
+    dataset_paths, joint_names,
+    vae, classifier, device,
+    numJoints, time_steps, num_epochs,
+    scale_cache, save_path, batch_size,
+    delta=1,
+    use_class_loss=False,
+    class_mapping=None,
+    seed=42,
+):
+    """
+    Fine-tune a single final VAE(+optional classifier head) using ALL available IDs
+    from dataset_paths. Saves to save_path and returns the loaded+eval model.
+
+    Note: uses your existing makeSubsetLoaders + uTraining.fine_tune_vae_save_best.
+    """
+
+    def get_all_patient_ids(dataset_paths, joint_names):
+        all_ids = set()
+        for dataset_path in dataset_paths:
+            patient_data = load_dataset(dataset_path, joint_names)  # {pid: {...}}
+            all_ids.update(patient_data.keys())
+        return sorted(list(all_ids))
+
+    # Determinism
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    all_ids = get_all_patient_ids(dataset_paths, joint_names)
+    if len(all_ids) == 0:
+        raise ValueError("No IDs found in dataset_paths.")
+
+    # Make loaders: train on all IDs, val on (a small stable subset) OR reuse train as val
+    # If your fine_tune_vae_save_best requires a val_loader, do a small split.
+    # Here: take ~10% (at least 1) as val for early stopping, but still "final" training is on ~90%.
+    n_val = max(1, int(0.1 * len(all_ids)))
+    val_ids = all_ids[:n_val]
+    train_ids = all_ids[n_val:]
+
+    train_loader, val_loader, train_eval_loader, val_eval_loader = makeSubsetLoaders(
+        dataset_paths, joint_names, train_ids, val_ids, batch_size
+    )
+
+    vae_copy = copy.deepcopy(vae)
+    classifier_copy = copy.deepcopy(classifier)
+
+    if not os.path.exists(save_path):
+        print(f"Training FINAL model on all data (train={len(train_ids)}, val={len(val_ids)})")
+        uTraining.fine_tune_vae_save_best(
+            vae_copy, classifier_copy,
+            train_loader, val_loader,
+            device, numJoints, time_steps, num_epochs,
+            scale_cache, save_path, delta,
+            use_class_loss=use_class_loss,
+            class_mapping=class_mapping
+        )
+    else:
+        print(f"Using existing FINAL checkpoint: {save_path}")
+
+    # Load the best weights into the model you return
+    vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
+    vae_copy.eval()
+    return vae_copy, (train_eval_loader, val_eval_loader)

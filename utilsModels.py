@@ -529,3 +529,90 @@ class TemporalConvAutoencoder(nn.Module):
             pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
 
         return x_recon, z, mu, log_var, pred_gait_speed
+
+
+class VariationalAutoEncoder_2head(nn.Module):
+    def __init__(self, input_dim, hidden_layers, z_dims, dropout=0.2, num_masked=0, timepoint_mask=0, c_gs=1, use_gs_regressor=True, normalize=(0, 1)):
+        super(VariationalAutoEncoder_2head, self).__init__()
+        self.encoder = Encoder(input_dim, hidden_layers, z_dims, dropout)
+        self.decoder = Decoder(z_dims, list(reversed(hidden_layers)), input_dim, dropout)
+        self.num_masked = num_masked
+        self.timepoint_mask = timepoint_mask
+        self.c_gs = c_gs
+        self.gait_speed_regressor = nn.Linear(z_dims, 1)
+        self.dampening_regressor = nn.Linear(z_dims, 1)
+        self.use_gs_regressor = use_gs_regressor
+        self.normalize_mean = normalize[0]
+        self.normalize_std = normalize[1]
+
+    def reparameterization(self, mu, log_var):
+        std = torch.exp(0.5 * log_var)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def forward(self, x, use_reparam=True):
+        if self.training:
+            x = mask_joint_timeseries(x, num_masked=self.num_masked)
+            x = mask_timepoints(x, timepoint_mask=self.timepoint_mask)
+
+        # Normalization
+        x = (x - self.normalize_mean) / self.normalize_std
+
+        x = x.view(x.shape[0], -1)
+        mu, log_var = self.encoder(x)
+
+        if use_reparam:
+            z = self.reparameterization(mu, log_var)
+        else:
+            z = mu
+
+        x_recon = self.decoder(z)
+        x_recon = x_recon.view(x.shape[0], 24, -1)
+
+        # Un-normalization
+        x_recon = x_recon * self.normalize_std + self.normalize_mean
+
+        # Gait speed distance
+        norm_z_distance = torch.norm(mu, p=2, dim=1) / torch.sqrt(torch.tensor(mu.shape[1], device=mu.device, dtype=mu.dtype))
+
+        if self.use_gs_regressor:
+            pred_gait_speed = self.gait_speed_regressor(mu).squeeze(-1)
+        else:
+            pred_gait_speed = self.c_gs / (norm_z_distance + 1e-8)
+
+        pred_damp = self.dampening_regressor(mu).squeeze(-1)
+
+        return x_recon, z, mu, log_var, pred_gait_speed, pred_damp
+
+
+def loss_function_2head(x_recon, x, mu, log_var,
+                  pred_main, target_main,
+                  pred_damp=None, target_damp=None,
+                  mask=None, cache=(1, 1, 1, "MAE")):
+    """
+    cache:
+      4-tuple: (alpha, beta, gamma_main, loss_type), gamma_damp=0
+      5-tuple: (alpha, beta, gamma_main, gamma_damp, loss_type)
+    """
+    if len(cache) == 4:
+        alpha, beta, gamma_main, loss_type = cache
+        gamma_damp = 0.0
+    else:
+        alpha, beta, gamma_main, gamma_damp, loss_type = cache
+
+    recon_loss = Recon_loss(x_recon, x, mask, loss_type=loss_type)
+    kl_loss = KL_divergence(mu, log_var)
+    main_loss = GS_loss(pred_main, target_main)
+
+    # NEW: dampening loss
+    damp_loss = recon_loss.new_tensor(0.0)
+    if (pred_damp is not None) and (target_damp is not None) and gamma_damp != 0:
+        damp_loss = GS_loss(pred_damp, target_damp)
+
+    total = (alpha * recon_loss +
+             beta  * kl_loss +
+             gamma_main * main_loss +
+             gamma_damp * damp_loss)
+
+    updated_cache = (recon_loss, kl_loss, main_loss, damp_loss)
+    return total, updated_cache

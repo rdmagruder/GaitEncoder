@@ -384,7 +384,7 @@ def compute_paired_ttest(surgical_rmse, z_rmse_foundational, distance_metric, da
     paired_surgical = np.array([surgical_rmse[pid] for pid in patient_ids])
     paired_foundational = np.array([z_rmse_foundational[pid] for pid in patient_ids])
 
-    t_stat, p_value = stats.ttest_rel(paired_foundational, paired_surgical, alternative='less')
+    t_stat, p_value = stats.ttest_rel(paired_foundational, paired_surgical)
     corrected_alpha = 0.05 / 1  # Bonferroni correction for 1 comparison
 
     print(f"Paired T-Test: t = {t_stat:.4f}, p = {p_value:.4f} | Bonferroni alpha = {corrected_alpha:.4f}")
@@ -611,3 +611,301 @@ def plot_ztransistor_hip_prediction(zTransistor, vae, pre_avg_data_train, post_a
     fig.suptitle(f"zTransistor: True Pre vs Predicted Post for {joint_name}", fontsize=12)
     plt.tight_layout(rect=[0, 0, 1, 0.95])
     plt.show()
+
+
+
+def compute_surgical_mu_means(data_loader, vae, device, hoa_prefix="HOA"):
+    """
+    Dampening-style surgery pairing:
+      - Encode ALL strides
+      - Average latent μ per patient for pre and post
+    Returns:
+      mu_pre_mean  : dict[patient_id] -> torch.Tensor (z,)
+      mu_post_mean : dict[patient_id] -> torch.Tensor (z,)
+      mu_pre_all   : dict[patient_id] -> list of torch.Tensor (z,)  (optional, useful later)
+      mu_post_all  : dict[patient_id] -> list of torch.Tensor (z,)  (optional)
+    """
+    vae.eval()
+
+    mu_pre_all  = defaultdict(list)
+    mu_post_all = defaultdict(list)
+
+    with torch.no_grad():
+        for batch in data_loader:
+            x = batch["features"].to(device)     # (B, T, J) normalized
+            meta = batch["metadata"]
+
+            _, _, mu, _, _ = vae(x, use_reparam=False)  # mu: (B, z)
+
+            for i in range(len(meta)):
+                pid = meta[i]["patientId"]
+                if not str(pid).startswith(hoa_prefix):
+                    continue
+
+                pp = meta[i]["prepost"]  # 'pre' or 'post'
+                if pp == "pre":
+                    mu_pre_all[pid].append(mu[i].detach().cpu())
+                elif pp == "post":
+                    mu_post_all[pid].append(mu[i].detach().cpu())
+
+    mu_pre_mean = {}
+    mu_post_mean = {}
+
+    # only keep patients that have both pre and post
+    for pid in sorted(set(mu_pre_all.keys()) & set(mu_post_all.keys())):
+        mu_pre_mean[pid]  = torch.stack(mu_pre_all[pid],  dim=0).mean(dim=0)  # (z,)
+        mu_post_mean[pid] = torch.stack(mu_post_all[pid], dim=0).mean(dim=0)  # (z,)
+
+    return mu_pre_mean, mu_post_mean, mu_pre_all, mu_post_all
+
+
+import torch.nn.functional as F
+
+def train_ztransistor_on_mu_means(
+    zTransistor,
+    zOptim,
+    mu_pre_mean,
+    mu_post_mean,
+    device,
+    epochs=200,
+    verbose=False
+):
+    """
+    Train zTransistor to map patient mean μ_pre -> patient mean μ_post.
+    Loss is in latent space (MSE by default).
+    """
+    zTransistor.train()
+
+    # ensure same patient set
+    pids = sorted(set(mu_pre_mean.keys()) & set(mu_post_mean.keys()))
+    if len(pids) == 0:
+        raise ValueError("No patients with both pre and post μ means.")
+
+    for ep in range(epochs):
+        total = 0.0
+        n = 0
+
+        for pid in pids:
+            mu_pre  = mu_pre_mean[pid].to(device).unsqueeze(0)   # (1, z)
+            mu_post = mu_post_mean[pid].to(device).unsqueeze(0)  # (1, z)
+
+            zOptim.zero_grad()
+            mu_pred = zTransistor(mu_pre)
+
+            loss = F.mse_loss(mu_pred, mu_post)  # latent mean->mean
+            loss.backward()
+            zOptim.step()
+
+            total += loss.item()
+            n += 1
+
+        if verbose and ((ep + 1) % 10 == 0 or ep == 0):
+            print(f"Epoch {ep+1:03d} | mean latent MSE: {total / max(n,1):.6f}")
+
+    return zTransistor
+
+def eval_ztransistor_latent(zTransistor, mu_pre_mean, mu_post_mean, device):
+    zTransistor.eval()
+    pids = sorted(set(mu_pre_mean.keys()) & set(mu_post_mean.keys()))
+    mae_dict, rmse_dict = {}, {}
+
+    with torch.no_grad():
+        for pid in pids:
+            mu_pre  = mu_pre_mean[pid].to(device).unsqueeze(0)   # (1,z)
+            mu_post = mu_post_mean[pid].to(device).unsqueeze(0)
+
+            mu_pred = zTransistor(mu_pre)
+
+            mae = torch.mean(torch.abs(mu_pred - mu_post)).item()
+            rmse = torch.sqrt(torch.mean((mu_pred - mu_post) ** 2) + 1e-8).item()
+
+            mae_dict[pid] = mae
+            rmse_dict[pid] = rmse
+
+    return rmse_dict, mae_dict
+
+def compute_surgical_x_means(data_loader, device, hoa_prefix="HOA"):
+    pre_x, post_x = defaultdict(list), defaultdict(list)
+
+    for batch in data_loader:
+        x = batch["features"].to(device)   # (B,T,J) normalized
+        meta = batch["metadata"]
+
+        for i in range(len(meta)):
+            pid = meta[i]["patientId"]
+            if not str(pid).startswith(hoa_prefix):
+                continue
+            pp = meta[i]["prepost"]
+            if pp == "pre":
+                pre_x[pid].append(x[i].detach())
+            elif pp == "post":
+                post_x[pid].append(x[i].detach())
+
+    x_pre_mean, x_post_mean = {}, {}
+    for pid in sorted(set(pre_x.keys()) & set(post_x.keys())):
+        x_pre_mean[pid]  = torch.stack(pre_x[pid],  dim=0).mean(dim=0)  # (T,J)
+        x_post_mean[pid] = torch.stack(post_x[pid], dim=0).mean(dim=0)  # (T,J)
+    return x_pre_mean, x_post_mean
+
+def eval_ztransistor_decoded(
+    zTransistor, vae,
+    mu_pre_mean,
+    x_post_mean,   # dict pid -> (T,J) normalized OR unnormalized, but be consistent
+    device,
+    unnormalize=True
+):
+    """
+    Decode predicted μ_post and compare to mean post kinematics per patient.
+    """
+    zTransistor.eval()
+    vae.eval()
+
+    pids = sorted(set(mu_pre_mean.keys()) & set(x_post_mean.keys()))
+    rmse_dict, mae_dict = {}, {}
+
+    with torch.no_grad():
+        for pid in pids:
+            mu_pre = mu_pre_mean[pid].to(device).unsqueeze(0)  # (1,z)
+            mu_pred = zTransistor(mu_pre)                      # (1,z)
+
+            x_hat = vae.decoder(mu_pred)                       # typically (1, T*J) or (1,T,J)
+            # make it (T,J)
+            if x_hat.dim() == 2:
+                T, J = x_post_mean[pid].shape
+                x_hat = x_hat.view(1, T, J)
+            x_hat = x_hat.squeeze(0)                           # (T,J)
+
+            x_true = x_post_mean[pid].to(device)               # (T,J)
+
+            if unnormalize:
+                # IMPORTANT: only do this if x_true is also unnormalized.
+                x_hat = x_hat * vae.normalize_std + vae.normalize_mean
+
+            # mask like you did
+            valid_mask = (x_hat.abs().sum(dim=0) > 0) | (x_true.abs().sum(dim=0) > 0)
+            x_hat_m = x_hat[:, valid_mask]
+            x_true_m = x_true[:, valid_mask]
+
+            mse = torch.mean((x_hat_m - x_true_m) ** 2)
+            rmse = torch.sqrt(mse + 1e-8).item()
+            mae = torch.mean(torch.abs(x_hat_m - x_true_m)).item()
+
+            rmse_dict[pid] = rmse
+            mae_dict[pid] = mae
+
+    return rmse_dict, mae_dict
+
+
+def compute_paired_ttest_muLevel(
+    surgical_metric_dict,
+    z_metric_dict,
+    distance_metric="MAE",
+    dataset_tag="Training",
+    savepath=None,
+    n_comparisons=1,          # Bonferroni count
+    title="Hip Replacement Outcome Prediction",
+    palette=("green", "blue"),
+    method_labels=("Average Effect \nof Surgery", "VAE-based \nPrediction"),
+    print_effect_size=True
+):
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from scipy import stats
+
+    # --- Pair on intersection of patient IDs ---
+    patient_ids = sorted(set(surgical_metric_dict.keys()) & set(z_metric_dict.keys()))
+    if len(patient_ids) == 0:
+        raise ValueError("No overlapping patient IDs between baseline and zTransistor results.")
+
+    paired_surgical = np.array([surgical_metric_dict[pid] for pid in patient_ids], dtype=float)
+    paired_z = np.array([z_metric_dict[pid] for pid in patient_ids], dtype=float)
+
+    # drop any NaNs in either
+    keep = np.isfinite(paired_surgical) & np.isfinite(paired_z)
+    patient_ids = [pid for pid, k in zip(patient_ids, keep) if k]
+    paired_surgical = paired_surgical[keep]
+    paired_z = paired_z[keep]
+
+    # --- Paired t-test (z vs baseline) ---
+    # (same direction as your old code: ttest_rel(paired_foundational, paired_surgical))
+    t_stat, p_value = stats.ttest_rel(paired_z, paired_surgical)
+
+    corrected_alpha = 0.05 / max(int(n_comparisons), 1)
+    significant = (p_value < corrected_alpha)
+
+    # --- Effect size: Cohen's d for paired samples ---
+    # d = mean(diff) / std(diff)
+    d_paired = None
+    if print_effect_size:
+        diff = paired_z - paired_surgical
+        sd = np.std(diff, ddof=1)
+        d_paired = (np.mean(diff) / sd) if sd > 0 else np.nan
+
+    print(f"\n[{dataset_tag}] Paired t-test (zTransistor vs Average Surgery) on {distance_metric}")
+    print(f"N = {len(paired_z)} | t = {t_stat:.4f} | p = {p_value:.4g} | Bonferroni alpha = {corrected_alpha:.4g}")
+    print(f"Mean({distance_metric}) Average Surgery = {np.mean(paired_surgical):.4f}")
+    print(f"Mean({distance_metric}) zTransistor     = {np.mean(paired_z):.4f}")
+    print(f"Mean diff (z - avg) = {np.mean(paired_z - paired_surgical):.4f}")
+    if print_effect_size:
+        print(f"Cohen's d (paired; z-avg) = {d_paired:.4f}")
+
+    # --- Melted DataFrame for plotting ---
+    df = pd.DataFrame({
+        "Patient ID": patient_ids,
+        method_labels[0]: paired_surgical,
+        method_labels[1]: paired_z
+    })
+    df_melted = df.melt(id_vars=["Patient ID"], var_name="Method", value_name=distance_metric)
+
+    # --- Plot ---
+    fig, ax1 = plt.subplots(figsize=(6.5, 8))
+    sns.set_style("white")
+
+    summary = df_melted.groupby("Method")[distance_metric].agg(["mean", "std", "count"]).reset_index()
+    summary["SE"] = summary["std"] / np.sqrt(summary["count"])
+    scaled_widths = dict(zip(summary["Method"], 0.4 * summary["SE"]))
+
+    # mean ± std bar/line glyphs
+    for _, row in summary.iterrows():
+        method = row["Method"]
+        width = scaled_widths[method]
+        x = list(summary["Method"]).index(method)
+        y = row["mean"]
+        std = row["std"]
+        ax1.plot([x, x], [y - std, y + std], color='black', linewidth=3)
+        ax1.plot([x - width / 2, x + width / 2], [y, y], color='black', linewidth=3)
+
+    sns.stripplot(
+        x="Method", y=distance_metric, data=df_melted,
+        jitter=0.1, alpha=1, hue="Method",
+        palette=list(palette), dodge=False, ax=ax1
+    )
+    ax1.legend_.remove() if ax1.legend_ else None
+
+    ax1.set_title(title, fontsize=24)
+    ax1.set_ylabel(f"Kinematic {distance_metric} (°)", fontsize=24)
+    ax1.set_xlabel(None)
+    ax1.set_xticklabels([method_labels[0], method_labels[1]], fontsize=24)
+    ax1.grid(False, axis='y')
+
+    ymax = float(df_melted[distance_metric].max())
+    ax1.set_ylim(0, ymax * 1.15 if ymax > 0 else 1)
+
+    if significant:
+        ax1.text(0.5, ymax * 1.03, "*", ha='center', va='bottom', fontweight='bold', fontsize=24)
+        ax1.plot([0, 1], [ymax * 1.05, ymax * 1.05], color='black', lw=3)
+
+    ax1.spines['top'].set_visible(False)
+    ax1.spines['right'].set_visible(False)
+    ax1.tick_params(axis='y', labelsize=20)
+    ax1.tick_params(axis='x', labelsize=24)
+
+    plt.tight_layout()
+    if savepath:
+        plt.savefig(savepath, format='svg', bbox_inches='tight', dpi=300)
+    plt.show()
+
+    return df_melted, significant, (t_stat, p_value, d_paired)
+
