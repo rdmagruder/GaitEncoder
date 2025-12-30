@@ -292,7 +292,7 @@ def plot_NM_vs_metric(healthy_dict, FSHD_dict, DM_dict, path_to_metadata_csv, me
 
     return fig
 
-def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Deviation from Mean Unimpaired", method="VAE"):
+def plot_oneNM_vs_metric(healthy_dict, NM_dict, path_to_metadata_csv, metric="Deviation from Mean Unimpaired", method="VAE", tag="DM"):
     metadata = pd.read_csv(path_to_metadata_csv)
     metadata = metadata.drop_duplicates(subset="ID", keep="first").set_index("ID")
 
@@ -300,8 +300,8 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
     data = []
     for patient_id, values in healthy_dict.items():
         data.append(["Control", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
-    for patient_id, values in DM_dict.items():
-        data.append(["DM", values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
+    for patient_id, values in NM_dict.items():
+        data.append([tag, values["distance"], values["avg_gait_speed"], metadata.loc[patient_id, "tft_tug"]])
 
     df_melted = pd.DataFrame(data, columns=["Condition", "Deviation from Mean Unimpaired", "Gait Speed", "TFT TUG"])
 
@@ -310,7 +310,7 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
     summary["SE"] = summary["std"] / np.sqrt(summary["count"])
 
     # Ensure correct ordering of conditions
-    condition_order = ["Control", "DM"]
+    condition_order = ["Control", tag]
     summary = summary.set_index("Condition").loc[condition_order].reset_index()
 
     # Create figure
@@ -331,8 +331,14 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
         title = "Gait Impairment"
     else:
         title = metric
+
+    if tag == "DM":
+        title = title + " of Myotonic Dystrophy"
+    elif tag == "FSHD":
+        title = title + " of FSHD"
     # Labels and formatting
-    ax.set_title(f"Zero-Shot {title} of Myotonic Dystrophy", fontsize=24)
+
+    ax.set_title(f"Zero-Shot {title}", fontsize=24)
     ax.set_ylabel(f"{metric}", fontsize=24)
     ax.set_xlabel(None)
     ax.set_xticks(range(2))
@@ -346,7 +352,7 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
 
     # Perform one-sided t-tests: Healthy vs FSHD and Healthy vs DM
     healthy_values = df_melted[df_melted["Condition"] == "Control"][metric]
-    DM_values = df_melted[df_melted["Condition"] == "DM"][metric]
+    NM_values = df_melted[df_melted["Condition"] == tag][metric]
 
     if metric == "Gait Speed":
         alternative = 'greater'
@@ -355,20 +361,20 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
 
 
     # Healthy vs DM
-    t_stat_healthy_DM, p_val_healthy_DM = stats.ttest_ind(healthy_values, DM_values, alternative=alternative)
-    print("Healthy vs DM:")
+    t_stat_healthy_NM, p_val_healthy_NM = stats.ttest_ind(healthy_values, NM_values, alternative=alternative)
+    print(f"Healthy vs {tag}:")
     print(f"Statistics for {metric}:")
     print(f"Healthy: {summary.loc[0, 'mean']:.2f} +/- {summary.loc[0, 'SE']:.2f}")
-    print(f"DM: {summary.loc[1, 'mean']:.2f} +/- {summary.loc[1, 'SE']:.2f}")
-    print(f"t-value: {t_stat_healthy_DM:.4f}, p-value: {p_val_healthy_DM:.4f}")
-    print("Significant:", p_val_healthy_DM < 0.05)
-    print("Effect size (Cohen's d):" + f" {(healthy_values.mean() - DM_values.mean()) / np.sqrt(((healthy_values.std() ** 2) + (DM_values.std() ** 2)) / 2):.4f}")
+    print(f"{tag}: {summary.loc[1, 'mean']:.2f} +/- {summary.loc[1, 'SE']:.2f}")
+    print(f"t-value: {t_stat_healthy_NM:.4f}, p-value: {p_val_healthy_NM:.4f}")
+    print("Significant:", p_val_healthy_NM < 0.05)
+    print("Effect size (Cohen's d):" + f" {(healthy_values.mean() - NM_values.mean()) / np.sqrt(((healthy_values.std() ** 2) + (NM_values.std() ** 2)) / 2):.4f}")
 
     # Add significance bars
     y_max = df_melted[metric].max()
     y_offset = y_max * 0.05  # Offset for bars
 
-    if p_val_healthy_DM < 0.05:
+    if p_val_healthy_NM < 0.05:
         ax.text(0.5, y_max *1.03, "*", ha='center', va='bottom', fontweight='bold', fontsize=24)
         ax.plot([0, 1], [y_max *1.05, y_max *1.05], color='black', lw=3)
 
@@ -377,14 +383,14 @@ def plot_DM_vs_metric(healthy_dict, DM_dict, path_to_metadata_csv, metric="Devia
 
 
     # Binary labels: 0 for Control, 1 for DM
-    df_melted["Label"] = df_melted["Condition"].map({"Control": 0, "DM": 1})
+    df_melted["Label"] = df_melted["Condition"].map({"Control": 0, tag: 1})
     X = df_melted["Deviation from Mean Unimpaired"].values
     y = df_melted["Label"].values
 
     # 1. Midpoint threshold between means
     mean_control = X[y == 0].mean()
-    mean_dm = X[y == 1].mean()
-    # threshold_mid = (mean_control + mean_dm) / 2
+    mean_nm = X[y == 1].mean()
+    # threshold_mid = (mean_control + mean_nm) / 2
     threshold_mid = 1.57  # Set to 1.57 as per your request
 
     # Predict labels using threshold
@@ -667,7 +673,7 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         )
 
         # Build subject dicts for TRAIN and VAL, matching your class set
-        if 'Healthy' in class_names:
+        if 'Healthy' in class_names and 'DM' in class_names:
             subject_dicts_FT_train = [
                 ('Healthy', healthy_mu_FT_tr),
                 ('DM', DM_mu_FT_tr),
@@ -675,6 +681,15 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
             subject_dicts_FT_val = [
                 ('Healthy', healthy_mu_FT_val),
                 ('DM', DM_mu_FT_val),
+            ]
+        elif 'Healthy' in class_names and 'FSHD' in class_names:
+            subject_dicts_FT_train = [
+                ('Healthy', healthy_mu_FT_tr),
+                ('FSHD', FSHD_mu_FT_tr),
+            ]
+            subject_dicts_FT_val = [
+                ('Healthy', healthy_mu_FT_val),
+                ('FSHD', FSHD_mu_FT_val),
             ]
         else:
             subject_dicts_FT_train = [

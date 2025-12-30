@@ -1005,7 +1005,7 @@ def agematched_mu_values(vae, data_loader, device):
             _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
-            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 >= metadata[i]['age'] >= 55:
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 72 >= metadata[i]['age'] >= 62:
                 agematched_mu_values.append(mu[i].cpu().numpy())
 
     return np.array(agematched_mu_values)
@@ -1053,7 +1053,7 @@ def get_patient_mean_distances_agematched(vae, data_loader, device, healthy_mus,
             _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
-            if metadata[i]['subjectTags'] == '[\'healthy\']' and 65 >= metadata[i]['age'] >= 55:
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 72 >= metadata[i]['age'] >= 62:
                 pid = metadata[i]['patientId']
                 mu_i = mu[i].cpu().numpy()
                 d = get_normalized_mahalanobis_distance(mu_i, healthy_mus)
@@ -1102,7 +1102,7 @@ def get_agematched_gait_speeds(data_loader, agg="mean"):
         for i in range(len(metadata)):
             if (
                 metadata[i]['subjectTags'] == '[\'healthy\']'
-                and 65 >= metadata[i]['age'] >= 55
+                and 72 >= metadata[i]['age'] >= 62
             ):
                 pid = metadata[i]['patientId']
                 gait_speeds_by_pid[pid].append(metadata[i]['gait_speed'])
@@ -1183,6 +1183,35 @@ def get_normalized_mahalanobis_distance(patient_mu_value, healthy_mu_values):
 
     # Normalize: square and divide by dimensionality
     normalized_distance = (d ** 2) / healthy_mu_values.shape[1]
+
+    return normalized_distance
+
+def get_normalized_mahalanobis_distance_agematched(patient_mu_value, age_matched_mu_values):
+    """
+    Computes the normalized Mahalanobis distance between a sample and the age-matched healthy distribution.
+    The normalization is done by squaring the Mahalanobis distance and dividing by latent dimension size,
+    so the expected value is ~1 if the sample is from the same distribution.
+    """
+    # Compute the mean and covariance of the age-matched healthy mu values
+    healthy_mu_mean = np.mean(age_matched_mu_values, axis=0)
+    cov_matrix = np.cov(age_matched_mu_values, rowvar=False)
+
+    # save covariance matrix to file if it doesn't exist
+    if not os.path.exists('agematched_cov_matrix.npy'):
+        # save covariance matrix to file
+        np.save('agematched_cov_matrix.npy', cov_matrix)
+    # save mean to file if it doesn't exist
+    if not os.path.exists('agematched_mean_mu.npy'):
+        np.save('agematched_mean_mu.npy', healthy_mu_mean)
+
+    # Invert the covariance matrix (pseudoinverse handles singularity)
+    inv_cov = np.linalg.pinv(cov_matrix)
+
+    # Raw Mahalanobis distance
+    d = mahalanobis(patient_mu_value.flatten(), healthy_mu_mean.flatten(), inv_cov)
+
+    # Normalize: square and divide by dimensionality
+    normalized_distance = (d ** 2) / age_matched_mu_values.shape[1]
 
     return normalized_distance
 
