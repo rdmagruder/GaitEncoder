@@ -402,10 +402,6 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
         gc.collect()
         torch.cuda.empty_cache()
 
-    # save the final model, even if it is not the best
-    torch.save(vae.state_dict(), save_path)
-    print("Final model saved, validation loss not considered.")
-
     loss_dict = {
         'recon_loss': recon_losses,
         'kl_loss': kl_losses,
