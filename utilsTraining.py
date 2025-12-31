@@ -411,6 +411,9 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
 
     end_time = time.perf_counter()
     print(f"Fine-tuning completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
+    
+    # NOTE: Do NOT save the final model here - only the best model should remain saved.
+    # Saving the final model would overwrite the best checkpoint and cause inconsistent results.
 
     return train_losses, val_losses, loss_dict
 
