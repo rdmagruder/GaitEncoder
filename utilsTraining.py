@@ -279,8 +279,7 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
     optimizer = torch.optim.Adam(trainable_params, lr=1e-3, weight_decay=1e-6)
 
     best_val_loss = np.inf
-    epoch_saved = 0
-    train_losses, val_losses = [], []
+    train_losses = []
     recon_losses, kl_losses, gs_losses, class_losses = [], [], [], []
     start_time = time.perf_counter()
 
@@ -327,84 +326,15 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
 
         train_losses.append(train_loss / len(train_loader))
 
-        # ----- Validation -----
-        vae.eval()
-        classifier.eval()
-        val_loss = 0
-        val_class_loss = 0
-        recon_loss_total = 0
-        kl_loss_total = 0
-        gs_loss_total = 0
-
-        with torch.no_grad():
-            for batch in val_loader:
-                data, metadata, mask = batch['features'].float().to(device), batch['metadata'], batch['mask'].to(device)
-                actual_gs = torch.tensor([m['gait_speed'] for m in metadata], dtype=torch.float32).to(device)
-
-                class_labels = torch.tensor([
-                    class_mapping.get(m['subjectTags'], -1) for m in metadata
-                ], dtype=torch.long).to(device)
-
-                if (class_labels == -1).any():
-                    print("Warning: There are samples with class labels not in mapping.")
-                    # continue
-
-                x_recon, z, mu, log_var, pred_gait_speed = vae(data, use_reparam=False)
-                class_logits = classifier(mu)
-
-                valid_mask = class_labels != -1
-                if valid_mask.any():
-                    class_logits = classifier(mu[valid_mask])
-                    class_loss = F.cross_entropy(class_logits, class_labels[valid_mask]) * delta
-                else:
-                    class_loss = torch.tensor(0.0, device=device)
-
-                val_class_loss += class_loss.item()
-
-                vae_loss, (recon_l, kl_l, gs_l) = uModels.loss_function(x_recon, data, mu, log_var, pred_gait_speed, actual_gs, mask, scale_cache)
-                if use_class_loss:
-                    total_loss = vae_loss + class_loss
-                else:
-                    total_loss = vae_loss
-                recon_loss_total += recon_l.item()
-                kl_loss_total += kl_l.item()
-                gs_loss_total += gs_l.item()
-                val_loss += total_loss.item()
-
-        val_losses.append(val_loss / len(val_loader))
-        recon_losses.append(recon_loss_total / len(val_loader))
-        kl_losses.append(kl_loss_total / len(val_loader))
-        gs_losses.append(gs_loss_total / len(val_loader))
-        class_losses.append(val_class_loss / len(val_loader))
-
         if (epoch + 1) % 5 == 0:
-            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}, Class Val Loss: {class_losses[-1]:.4f}")
+            print(f"Epoch {epoch + 1}, Train Loss: {train_losses[-1]:.4f}")
 
-        if use_class_loss:
-            if class_losses[-1] < best_val_loss:
-                best_val_loss = class_losses[-1]
-                best_model = vae.state_dict()
-                torch.save(best_model, save_path)
-                epoch_saved = epoch + 1
-                print(f"Best model saved at epoch {epoch_saved}")
-        else:
-            if val_losses[-1] < best_val_loss:
-                best_val_loss = val_losses[-1]
-                best_model = vae.state_dict()
-                torch.save(best_model, save_path)
-                epoch_saved = epoch + 1
-                print(f"Best model saved at epoch {epoch_saved}")
-
-        # if it has been >30 epochs since the last best model was saved, break
-        if epoch - epoch_saved > 30 and early_stop:
-            print("No improvement in validation loss for 30 epochs. Stopping training.")
-            break
         gc.collect()
         torch.cuda.empty_cache()
 
     # save the final model, even if it is not the best
     torch.save(vae.state_dict(), save_path)
-    print("Final model saved, validation loss not considered.")
+    print("Final model saved, validation not considered.")
 
     loss_dict = {
         'recon_loss': recon_losses,
@@ -414,9 +344,9 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
     }
 
     end_time = time.perf_counter()
-    print(f"Fine-tuning completed in {(end_time - start_time) / 60:.2f} minutes. Best model saved at epoch {epoch_saved}")
+    print(f"Fine-tuning completed in {(end_time - start_time) / 60:.2f} minutes.")
 
-    return train_losses, val_losses, loss_dict
+    return train_losses, loss_dict
 
 
 
@@ -793,7 +723,7 @@ def plot_linear_fit(model, train_loader, val_loader, device, subjectTags=True):
 # Define function to plot latent space representations
 def plot_latent_space(mu_values, labels, title='Latent Space Representation', class_mapping=None):
     # Apply UMAP transformation
-    mu_umap = umap.UMAP(n_neighbors=15, min_dist=0.1, metric='euclidean').fit_transform(mu_values)
+    mu_umap = umap.UMAP(n_neighbors=15, min_dist=0.1, metric='euclidean', random_state=42).fit_transform(mu_values)
 
     # If class_mapping is not provided, default to a basic mapping
     if class_mapping is None:

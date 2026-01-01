@@ -14,7 +14,7 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.svm import SVC
 from scipy.stats import pearsonr
 import copy
-from utilsUniversalDatasets import makeSubsetLoaders, load_dataset
+from utilsUniversalDatasets import makeSubsetLoaders, load_dataset, makeDataset_no_split_multiple
 import os
 import random
 
@@ -338,7 +338,7 @@ def plot_oneNM_vs_metric(healthy_dict, NM_dict, path_to_metadata_csv, metric="De
         title = title + " of FSHD"
     # Labels and formatting
 
-    ax.set_title(f"Zero-Shot {title}", fontsize=24)
+    ax.set_title(f"Fine-tuned {title}", fontsize=24)
     ax.set_ylabel(f"{metric}", fontsize=24)
     ax.set_xlabel(None)
     ax.set_xticks(range(2))
@@ -628,6 +628,7 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         # Training set is EVERYONE except the fold's val IDs
         val_id_set = set(val_ids)
         train_ids = sorted([pid for pid in all_available_ids if pid not in val_id_set])
+        train_id_set = set(train_ids)
 
         # Sanity checks (optional)
         if not train_ids:
@@ -645,12 +646,6 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         )
 
         save_path = f"{save_base_path}_fold{fold_idx + 1}.pth"
-
-        seed = 42
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
 
         # train a new model if no saved model exists for this fold, and then load the saved model, regardless
         if not os.path.exists(save_path):
@@ -701,6 +696,38 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
                 ('DM', DM_mu_FT_val),
             ]
 
+        def pid_set(subject_dicts):
+            return set(
+                pid
+                for _, subj_dict in subject_dicts
+                for pid in subj_dict.keys()
+            )
+
+        train_pid_set = pid_set(subject_dicts_FT_train)
+        val_pid_set = pid_set(subject_dicts_FT_val)
+
+        # (A) SVM val must be exactly val_ids (or a subset if some classes missing)
+        bad_val = val_pid_set - val_id_set
+        if bad_val:
+            print("SVM VAL contains PIDs not in VAE val:", list(bad_val)[:10])
+            raise RuntimeError("SVM val PID leakage")
+
+        # (B) SVM train must be subset of VAE fine-tune train
+        bad_train = train_pid_set - train_id_set
+        if bad_train:
+            print("SVM TRAIN contains PIDs not in VAE train:", list(bad_train)[:10])
+            raise RuntimeError("SVM train PID mismatch")
+
+        # (C) No overlap between SVM train and val
+        overlap = train_pid_set & val_pid_set
+        if overlap:
+            print("Train/Val overlap:", list(overlap)[:10])
+            raise RuntimeError("Train/val PID overlap")
+
+        if overlap:
+            print("LEAKAGE PIDs:", list(overlap)[:10])
+            raise RuntimeError("PID leakage detected between SVM train and val")
+
         # Build TRAIN arrays from training μ
         X_train, y_train = [], []
         for label_str, subj_dict in subject_dicts_FT_train:
@@ -719,6 +746,10 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         X_val = np.array(X_val)
         y_val = np.array(y_val)
 
+        from collections import Counter
+
+        print("Train class balance:", Counter(y_train))
+        print("Val class balance:  ", Counter(y_val))
 
         # (Optional) bail out if a class is missing in training for this fold
         if len(np.unique(y_train)) < len(class_names):
@@ -1198,25 +1229,27 @@ def finetune_final_model_all_data(
     if len(all_ids) == 0:
         raise ValueError("No IDs found in dataset_paths.")
 
-    # Make loaders: train on all IDs, val on (a small stable subset) OR reuse train as val
-    # If your fine_tune_vae_save_best requires a val_loader, do a small split.
-    # Here: take ~10% (at least 1) as val for early stopping, but still "final" training is on ~90%.
-    n_val = max(1, int(0.1 * len(all_ids)))
-    val_ids = all_ids[:n_val]
-    train_ids = all_ids[n_val:]
+    # # Make loaders: train on all IDs, val on (a small stable subset) OR reuse train as val
+    # # If your fine_tune_vae_save_best requires a val_loader, do a small split.
+    # # Here: take ~10% (at least 1) as val for early stopping, but still "final" training is on ~90%.
+    # n_val = max(1, int(0.1 * len(all_ids)))
+    # val_ids = all_ids[:n_val]
+    # train_ids = all_ids[n_val:]
 
-    train_loader, val_loader, train_eval_loader, val_eval_loader = makeSubsetLoaders(
-        dataset_paths, joint_names, train_ids, val_ids, batch_size
-    )
+    # train_loader, val_loader, train_eval_loader, val_eval_loader = makeSubsetLoaders(
+    #     dataset_paths, joint_names, train_ids, val_ids, batch_size
+    # )
+    train_loader = makeDataset_no_split_multiple(dataset_paths, joint_names)
+
 
     vae_copy = copy.deepcopy(vae)
     classifier_copy = copy.deepcopy(classifier)
 
     if not os.path.exists(save_path):
-        print(f"Training FINAL model on all data (train={len(train_ids)}, val={len(val_ids)})")
+        print(f"Training FINAL model on all data (train={len(all_ids)}, val=None)")
         uTraining.fine_tune_vae_save_best(
             vae_copy, classifier_copy,
-            train_loader, val_loader,
+            train_loader, train_loader,
             device, numJoints, time_steps, num_epochs,
             scale_cache, save_path, delta,
             use_class_loss=use_class_loss,
@@ -1228,4 +1261,4 @@ def finetune_final_model_all_data(
     # Load the best weights into the model you return
     vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
     vae_copy.eval()
-    return vae_copy, (train_eval_loader, val_eval_loader)
+    return vae_copy
