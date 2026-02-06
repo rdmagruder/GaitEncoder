@@ -453,7 +453,7 @@ def cross_validate_vae_hyperparams(
                         )
 
                         scale_cache = (alpha, beta, gamma, "MAE")
-                        tmp_path = "tmp_cv_vae.pth"
+                        tmp_path = "soidontfuckitup/tmp_cv_vae.pth"
 
                         _, val_losses, _ = uTraining.train_vae_save_best(
                             model_copy, optimizer, train_loader, val_loader, device,
@@ -820,7 +820,36 @@ def loso_regression(
     plt.savefig(fig_name, dpi=150)
     plt.close()
 
+
+    pid_colors = make_pid_color_map(pid_all)
+
+    # Per-patient grid
+    plot_loso_per_patient_subplots(
+        y_true=y_true,
+        y_pred=y_pred,
+        pid_all=pid_all,
+        pid_colors=pid_colors,
+        fig_name=fig_name.replace(".png", "_per_patient.png"),
+        title_prefix=title
+    )
+
+    # Overlay plot
+    plot_loso_overlay_regressions(
+        y_true=y_true,
+        y_pred=y_pred,
+        pid_all=pid_all,
+        pid_colors=pid_colors,
+        fig_name=fig_name.replace(".png", "_overlay.png"),
+        title=title
+    )
+
+
     return r2, r, p, mae, mae_std
+
+def make_pid_color_map(pid_all):
+    unique_pids = np.unique(pid_all)
+    cmap = plt.get_cmap('tab10' if len(unique_pids) <= 10 else 'tab20')
+    return {pid: cmap(i) for i, pid in enumerate(unique_pids)}
 
 
 def extract_kinematics_and_kcf(patient_data, target_col="peak_sound_knee_contact_force"):
@@ -976,6 +1005,174 @@ def loso_regression_kinematics_baseline(
     plt.close()
 
     return r2, r, p
+
+def plot_loso_per_patient_subplots(
+        y_true, y_pred, pid_all,
+        pid_colors,
+        fig_name="loso_kcf_per_patient.png",
+        title_prefix="LOSO KCF"
+):
+    """
+    Plot per-patient predicted vs true KCF in a 2x4 grid.
+    """
+
+    unique_pids = np.unique(pid_all)
+    n_patients = len(unique_pids)
+
+    assert n_patients == 8, f"Expected 8 patients, got {n_patients}"
+
+    # Global axis limits
+    all_vals = np.concatenate([y_true, y_pred])
+    pad = 0.05 * (all_vals.max() - all_vals.min())
+    axis_min = all_vals.min() - pad
+    axis_max = all_vals.max() + pad
+
+    fig, axes = plt.subplots(2, 4, figsize=(18, 8), sharex=True, sharey=True)
+    axes = axes.flatten()
+
+    for ax, pid in zip(axes, unique_pids):
+        mask = pid_all == pid
+        yt = y_true[mask]
+        yp = y_pred[mask]
+
+        # Scatter
+        color = pid_colors[pid]
+
+        ax.scatter(yt, yp, color=color, alpha=0.7, s=25)
+
+        # Linear regression for this patient
+        m, b = np.polyfit(yt, yp, 1)
+        x_line = np.linspace(axis_min, axis_max, 100)
+        y_line = m * x_line + b
+        ax.plot(
+            x_line, y_line,
+            color=color,
+            linewidth=2
+        )
+
+        # Identity line
+        ax.plot(
+            [axis_min, axis_max],
+            [axis_min, axis_max],
+            linestyle="--",
+            alpha=0.5,
+            linewidth=1
+        )
+
+        # Stats
+        r, _ = pearsonr(yt, yp)
+        r2 = r ** 2
+
+        ax.set_title(f"{pid}\n$r$={r:.2f}, $R^2$={r2:.2f}")
+        ax.set_xlim(axis_min, axis_max)
+        ax.set_ylim(axis_min, axis_max)
+        ax.set_aspect("equal", adjustable="box")
+
+    fig.supxlabel("True KCF")
+    fig.supylabel("Predicted KCF")
+    fig.suptitle(title_prefix, fontsize=14)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.savefig(fig_name, dpi=150, bbox_inches="tight")
+    plt.close()
+
+    print(f"Saved per-patient LOSO plot to {fig_name}")
+
+def plot_loso_overlay_regressions(
+        y_true, y_pred, pid_all,
+        pid_colors,
+        fig_name="loso_kcf_overlay.png",
+        title="LOSO KCF prediction (overlay)"
+):
+    """
+    Overlay per-subject scatter + regression lines, with a global regression in black.
+    """
+
+    unique_pids = np.unique(pid_all)
+
+    # Global axis limits
+    all_vals = np.concatenate([y_true, y_pred])
+    pad = 0.05 * (all_vals.max() - all_vals.min())
+    axis_min = all_vals.min() - pad
+    axis_max = all_vals.max() + pad
+
+    plt.figure(figsize=(6.5, 6))
+
+    # --- Per-subject scatter + regression ---
+    for pid in unique_pids:
+        mask = pid_all == pid
+        yt = y_true[mask]
+        yp = y_pred[mask]
+        color = pid_colors[pid]
+
+        plt.scatter(
+            yt, yp,
+            color=color,
+            alpha=0.08,
+            s=20,
+            edgecolor='none'
+        )
+
+        if len(yt) > 1:
+            m, b = np.polyfit(yt, yp, 1)
+            x_line = np.linspace(axis_min, axis_max, 100)
+            plt.plot(
+                x_line, m * x_line + b,
+                color=color,
+                linewidth=2,
+                alpha=0.8
+            )
+
+    # --- Global regression ---
+    m_all, b_all = np.polyfit(y_true, y_pred, 1)
+    x_line = np.linspace(axis_min, axis_max, 200)
+    plt.plot(
+        x_line, m_all * x_line + b_all,
+        color="black",
+        linewidth=3,
+        label="Global LOSO fit"
+    )
+
+    # Identity line
+    plt.plot(
+        [axis_min, axis_max],
+        [axis_min, axis_max],
+        linestyle="--",
+        color="black",
+        alpha=0.4,
+        linewidth=1
+    )
+
+    plt.xlim(axis_min, axis_max)
+    plt.ylim(axis_min, axis_max)
+    plt.gca().set_aspect("equal", adjustable="box")
+
+    plt.xlabel("True KCF")
+    plt.ylabel("Predicted KCF")
+    plt.title(title)
+
+    # Legend (lines only)
+    legend_handles = [
+        Line2D([0], [0], color=pid_colors[pid], lw=2, label=str(pid))
+        for pid in unique_pids
+    ]
+    legend_handles.append(
+        Line2D([0], [0], color="black", lw=3, label="Global fit")
+    )
+
+    plt.legend(
+        handles=legend_handles,
+        title="Subject ID",
+        bbox_to_anchor=(1.05, 1),
+        loc="upper left",
+        frameon=False
+    )
+
+    plt.tight_layout()
+    plt.savefig(fig_name, dpi=150, bbox_inches="tight")
+    plt.close()
+
+    print(f"Saved LOSO overlay regression plot to {fig_name}")
 
 
 # -----------------------------------------------------------------------------
@@ -1140,6 +1337,7 @@ def main(args):
         title="Baseline LOSO: kinematics → KCF",
         fig_name="loso_kcf_baseline.png",
     )
+
 
     print("\n" + "=" * 80)
     print("Fine-tuning & LOSO KCF Regression Complete!")
