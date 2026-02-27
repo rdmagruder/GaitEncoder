@@ -94,6 +94,26 @@ plt.tight_layout()
 plt.savefig("participant_distribution_donuts.svg", format='svg', bbox_inches='tight')
 plt.show()
 
+#make a single donut with all participants:
+total_population_counts = {
+    'Young Adults': train_counts['Young Adults'] + val_counts['Young Adults'] + test_counts.get('Young Adults', 0) + train_counts['Pediatric'] + val_counts['Pediatric'] + test_counts.get('Pediatric', 0),
+    'Geriatric': train_counts['Geriatric'] + val_counts['Geriatric'] + test_counts.get('Geriatric', 0),
+    'Cerebral Palsy': train_counts['Cerebral Palsy'] + val_counts['Cerebral Palsy'] + test_counts.get('Cerebral Palsy', 0),
+    'Hip OA': train_counts['Hip OA'] + val_counts['Hip OA'] + test_counts.get('Hip OA', 0),
+    'Knee OA': train_counts['Knee OA'] + val_counts['Knee OA'] + test_counts.get('Knee OA', 0),
+    'Stroke': train_counts['Stroke'] + val_counts['Stroke'] + test_counts.get('Stroke', 0),
+    'Parkinson\'s': test_counts.get('Parkinson\'s', 0),
+    'Myotonic dystrophy': test_counts.get('Myotonic dystrophy', 0),
+    'FSHD': test_counts.get('FSHD', 0),
+}
+
+fig = plt.figure(figsize=(8, 8))
+ax_total = fig.add_subplot(1, 1, 1)
+plot_donut(ax_total, total_population_counts, base_radius, f"Total Population")
+plt.tight_layout()
+plt.savefig("participant_distribution_total_donut.svg", format='svg', bbox_inches='tight')
+plt.show()
+
 
 # import pandas as pd
 # import seaborn as sns

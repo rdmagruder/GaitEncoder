@@ -1,4 +1,5 @@
 # %% Imports
+from utilsTraining import agematched_mu_values
 from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_with_subtalar_override, \
     makeDataset_noWeighting, makeDataset_filtered_KOA
 import utilsModels as uModels
@@ -23,6 +24,7 @@ import random
 import math
 import copy
 import matplotlib as mpl
+from statsmodels.stats.contingency_tables import mcnemar
 
 
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
@@ -126,6 +128,7 @@ DM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_DM"
 NM_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM"
 PD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD"
 FSHD_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_FSHD"
+OpenCap_stroke_dataset = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_Stroke"
 
 healthy_and_DM_datasets = [
     r"C:\Users\MoBL2\DATA\CleanedStrides\Bertaux_healthy",
@@ -148,7 +151,7 @@ training_datasets_withDM = [
     r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_DM"
 ]
 
-# Load datasets
+# %% Load datasets
 train_loader, val_loader = makeDataset(training_datasets, analysis_angles, batch_size=batch_size)
 train_loader_noWeighting, val_loader_noWeighting = makeDataset_noWeighting(training_datasets, analysis_angles, batch_size=batch_size)
 
@@ -171,6 +174,7 @@ loader_NM = makeDataset_no_split(NM_dataset, analysis_angles)
 loader_DM = makeDataset_no_split(DM_dataset, analysis_angles)
 loader_parkinson = makeDataset_no_split(PD_dataset, analysis_angles)
 loader_stroke = makeDataset_no_split(stroke_datasets[0], analysis_angles)
+loader_OpenCap_stroke = makeDataset_no_split(OpenCap_stroke_dataset, analysis_angles)
 
 input_dim = numJoints * time_steps
 print()
@@ -449,6 +453,16 @@ mean_gait_speed_stroke = np.mean(loader_stroke.dataset.metadata['gait_speed'])
 std_gait_speed_stroke = np.std(loader_stroke.dataset.metadata['gait_speed'])
 print(f"Mean Gait Speed (Stroke): {mean_gait_speed_stroke:.2f} ± {std_gait_speed_stroke:.2f} m/s")
 
+#histplot for gait speed
+plt.figure(figsize=(10, 6))
+sns.histplot(train_loader_healthy.dataset.metadata['gait_speed'], bins=30, kde=True)
+plt.xlabel("Gait Speed (m/s)")
+plt.ylabel("Frequency")
+plt.title("Gait Speed of Unimpaired Training Subjects")
+# save the figure
+plt.savefig("gait_speed_unimpaired_training_histogram.svg", format='svg', dpi=300)
+plt.show()
+
 # 95th percentile of stroke speeds
 threshold_gait_speed_stroke = np.percentile(loader_stroke.dataset.metadata['gait_speed'], 95)
 print(f"95th percentile Gait Speed (Stroke): {threshold_gait_speed_stroke:.2f} m/s")
@@ -474,6 +488,28 @@ stroke_mus = uTraining.get_mu_values(model, val_loader_stroke, device)
 # FSHD_mus = uTraining.get_mu_values(model, loader_NM, device, '[\'FSHD\']')
 DM_mus = uTraining.get_mu_values(model, loader_NM, device, '[\'DM\']')
 KOA_mus = uTraining.get_mu_values(model, val_loader_KOA_filtered, device)
+
+
+# print the 16 dimensions of the average healthy mu
+print("Average Healthy Mu:")
+for i in range(len(healthy_mus[0])):
+    print(f"Dimension {i+1}: {np.mean([mu[i] for mu in healthy_mus]):.2f} ± {np.std([mu[i] for mu in healthy_mus]):.2f}")
+print()
+# print the 16 dimensions of the average stroke mu
+print("Average Stroke Mu:")
+for i in range(len(stroke_mus[0])):
+    print(f"Dimension {i+1}: {np.mean([mu[i] for mu in stroke_mus]):.2f} ± {np.std([mu[i] for mu in stroke_mus]):.2f}")
+print()
+# print the average parkinsons off mu
+print("Average Parkinson's Off Mu:")
+for i in range(len(PD_off_mus[0])):
+    print(f"Dimension {i+1}: {np.mean([mu[i] for mu in PD_off_mus]):.2f} ± {np.std([mu[i] for mu in PD_off_mus]):.2f}")
+print()
+# print the average myotonic mu
+print("Average Myotonic Mu:")
+for i in range(len(DM_mus[0])):
+    print(f"Dimension {i+1}: {np.mean([mu[i] for mu in DM_mus]):.2f} ± {np.std([mu[i] for mu in DM_mus]):.2f}")
+print()
 
 # Compute normalized distances and label them by condition
 def compute_distances(mu_array, healthy_mus, condition_name):
@@ -755,7 +791,7 @@ mpl.rcParams['pdf.fonttype'] = 42
 
 fig = uNM.plot_NM_vs_metric(healthy_distance_avg, FSHD_distance_avg, DM_distance_avg, NM_file_path, metric="Deviation from Mean Unimpaired")
 fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
-# uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="Gait Speed", method="Gait Speed")
+uNM.plot_NM_vs_metric(healthy_distance_avg, FSHD_distance_avg, DM_distance_avg, NM_file_path, metric="Gait Speed", method="Gait Speed")
 # uNM.plot_NM_vs_metric(healthy_distance_svd_avg, FSHD_distance_svd_avg, DM_distance_svd_avg, NM_file_path, metric="TFT TUG", method="TFT")
 
 # save fig
@@ -814,16 +850,53 @@ torch.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
 classifier_DM = uModels.LinearClassifier(z_dims, 2).to(device)
 
-acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
-acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
-acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
-acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+acc_10mwt, df_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+acc_parker, df_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
+acc_mu, df_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
+acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
                                                     dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
                                                     classifier=classifier_DM, device=device, numJoints=numJoints,
                                                     num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_DM",
                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
+
+df_10mwt = df_10mwt.sort_values("pid")
+df_parker = df_parker.sort_values("pid")
+df_mu = df_mu.sort_values("pid")
+df_muFT = df_muFT.sort_values("pid")
+
+assert np.all(df_10mwt.pid.values == df_parker.pid.values)
+assert np.all(df_parker.pid.values == df_mu.pid.values)
+assert np.all(df_mu.pid.values == df_muFT.pid.values)
+a = (df_10mwt.y_pred == df_10mwt.y_true)
+b1 = (df_parker.y_pred == df_parker.y_true)
+b2 = (df_mu.y_pred == df_mu.y_true)
+b3 = (df_muFT.y_pred == df_muFT.y_true)
+
+table1 = [
+    [np.sum(a & b1),  np.sum(a & ~b1)],
+    [np.sum(~a & b1), np.sum(~a & ~b1)]
+]
+table2 = [
+    [np.sum(a & b2),  np.sum(a & ~b2)],
+    [np.sum(~a & b2), np.sum(~a & ~b2)]
+]
+table3 = [
+    [np.sum(a & b3),  np.sum(a & ~b3)],
+    [np.sum(~a & b3), np.sum(~a & ~b3)]
+]
+
+
+result = mcnemar(table1, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs Parker SVM classifiers:")
+print(result)
+result = mcnemar(table2, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs zero-shot SVM classifiers:")
+print(result)
+result = mcnemar(table3, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs Fine-tuned SVM classifiers:")
+print(result)
 
 
 sns.reset_defaults()
@@ -952,10 +1025,10 @@ torch.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
 classifier_FSHD = uModels.LinearClassifier(z_dims, 2).to(device)
 
-acc_10mwt, f1_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
-acc_parker, f1_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
-acc_mu, f1_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
-acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+acc_10mwt, df_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+acc_parker, df_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
+acc_mu, df_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
+acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
                                                     dataset_paths=[FSHD_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
                                                     classifier=classifier_FSHD, device=device, numJoints=numJoints,
                                                     num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_FSHD",
@@ -963,6 +1036,42 @@ acc_muFT, f1_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=labe
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
 
+df_10mwt = df_10mwt.sort_values("pid")
+df_parker = df_parker.sort_values("pid")
+df_mu = df_mu.sort_values("pid")
+df_muFT = df_muFT.sort_values("pid")
+
+assert np.all(df_10mwt.pid.values == df_parker.pid.values)
+assert np.all(df_parker.pid.values == df_mu.pid.values)
+assert np.all(df_mu.pid.values == df_muFT.pid.values)
+a = (df_10mwt.y_pred == df_10mwt.y_true)
+b1 = (df_parker.y_pred == df_parker.y_true)
+b2 = (df_mu.y_pred == df_mu.y_true)
+b3 = (df_muFT.y_pred == df_muFT.y_true)
+
+table1 = [
+    [np.sum(a & b1),  np.sum(a & ~b1)],
+    [np.sum(~a & b1), np.sum(~a & ~b1)]
+]
+table2 = [
+    [np.sum(a & b2),  np.sum(a & ~b2)],
+    [np.sum(~a & b2), np.sum(~a & ~b2)]
+]
+table3 = [
+    [np.sum(a & b3),  np.sum(a & ~b3)],
+    [np.sum(~a & b3), np.sum(~a & ~b3)]
+]
+
+
+result = mcnemar(table1, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs Parker SVM classifiers:")
+print(result)
+result = mcnemar(table2, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs zero-shot SVM classifiers:")
+print(result)
+result = mcnemar(table3, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs Fine-tuned SVM classifiers:")
+print(result)
 
 sns.reset_defaults()
 plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
@@ -1071,6 +1180,175 @@ fig = uNM.plot_oneNM_vs_metric(
 )
 fig.savefig("DMU_VAE_fine_tuned_FSHD.svg", format="svg", bbox_inches="tight")
 #
+
+# %% Train SVMs for healthy vs fshd vs DM
+subject_dicts = [
+    ('Healthy', healthy_mu),
+    ('FSHD', FSHD_mu),
+    ('DM', DM_mu),
+]
+class_mapping = {
+        '[\'healthy\']': 0,
+        '[\'FSHD\']': 1,
+        '[\'DM\']': 2
+    }
+label_map = {'Healthy': 0, 'FSHD': 1, 'DM': 2}
+class_names = ['Healthy', 'FSHD', 'DM']
+# ensure the classifier is initialized deterministically by setting the seeds again
+random.seed(seed)
+np.random.seed(seed)
+torch.manual_seed(seed)
+torch.cuda.manual_seed_all(seed)
+classifier_FSHD_DM = uModels.LinearClassifier(z_dims, 3).to(device)
+acc_10mwt, df_10mwt = uNM.run_feature_svm_cv(subject_dicts, feature_key="10mwt_features", label_map=label_map, class_names=class_names)
+acc_parker, df_parker = uNM.run_feature_svm_cv(subject_dicts, feature_key="parker_features", label_map=label_map, class_names=class_names)
+acc_mu, df_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_map=label_map, class_names=class_names)
+acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
+                                                    dataset_paths=[FSHD_dataset, DM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
+                                                    classifier=classifier_FSHD_DM, device=device, numJoints=numJoints,
+                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_FSHD_DM",
+                                                    batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
+                                                    feature_key="mu", delta=8, time_steps=time_steps,
+                                                    use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
+
+df_10mwt = df_10mwt.sort_values("pid")
+df_parker = df_parker.sort_values("pid")
+df_mu = df_mu.sort_values("pid")
+df_muFT = df_muFT.sort_values("pid")
+
+assert np.all(df_10mwt.pid.values == df_parker.pid.values)
+assert np.all(df_parker.pid.values == df_mu.pid.values)
+assert np.all(df_mu.pid.values == df_muFT.pid.values)
+a = (df_10mwt.y_pred == df_10mwt.y_true)
+b1 = (df_parker.y_pred == df_parker.y_true)
+b2 = (df_mu.y_pred == df_mu.y_true)
+b3 = (df_muFT.y_pred == df_muFT.y_true)
+
+table1 = [
+    [np.sum(a & b1),  np.sum(a & ~b1)],
+    [np.sum(~a & b1), np.sum(~a & ~b1)]
+]
+table2 = [
+    [np.sum(a & b2),  np.sum(a & ~b2)],
+    [np.sum(~a & b2), np.sum(~a & ~b2)]
+]
+table3 = [
+    [np.sum(a & b3),  np.sum(a & ~b3)],
+    [np.sum(~a & b3), np.sum(~a & ~b3)]
+]
+
+
+result = mcnemar(table1, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs Parker SVM classifiers:")
+print(result)
+result = mcnemar(table2, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs zero-shot SVM classifiers:")
+print(result)
+result = mcnemar(table3, exact=False, correction=True)
+print("McNemar's test result for 10mwt vs Fine-tuned SVM classifiers:")
+print(result)
+
+sns.reset_defaults()
+plt.rcParams.update({'font.size': 8, 'font.family': 'Arial'})
+mpl.rcParams['svg.fonttype'] = 'none'  # To keep text as text in Illustrator
+mpl.rcParams['pdf.fonttype'] = 42
+df = pd.DataFrame({
+    'Feature': ['10mwt', 'mu', 'mu_FT', 'SPACER', 'parker'],
+    'Balanced Accuracy': [acc_10mwt, acc_mu, acc_muFT, 0, acc_parker]
+})
+# Set color palette by feature
+feature_palette = {
+    '10mwt': '#FFD100',
+    'mu': '#43D1AD',
+    'mu_FT': '#B4656F',
+    'parker': '#034C3C',
+    'SPACER': 'white'  # make the bar invisible
+}
+plt.figure(figsize=(3.5, 3.5))
+ax = sns.barplot(data=df, x='Feature', y='Balanced Accuracy', palette=feature_palette)
+# Remove the white bar’s edge
+for patch, label in zip(ax.patches, df['Feature']):
+    if label == 'SPACER':
+        patch.set_linewidth(0)
+# Add value annotations (skip the spacer)
+for patch, label in zip(ax.patches, df['Feature']):
+    if label != 'SPACER':
+        height = patch.get_height()
+        ax.annotate(f"{height:.2f}", (patch.get_x() + patch.get_width()/2, height + 0.01),
+                    ha='center', va='bottom', fontsize=8)
+# Adjust x-tick labels to hide the SPACER
+ax.set_xticks([0, 1, 2, 4])
+ax.set_xticklabels(['', '', '', ''])
+# Add group labels under the x-axis
+plt.text(1, -0.04, 'Walking Features', ha='center', va='top', fontsize=10)
+plt.text(4, -0.04, 'Multi-Activity\nFeatures', ha='center', va='top', fontsize=10)
+# Final plot formatting
+plt.ylim(0, 1)
+plt.ylabel('Balanced Accuracy', fontsize=10)
+plt.xlabel('')
+plt.title('Control vs FSHD vs DM Classification')
+sns.despine(trim=True)
+plt.tight_layout()
+# Custom legend (only show the relevant features, skip spacer)
+handles = [
+    plt.Rectangle((0,0),1,1, color=feature_palette[feat]) for feat in ['10mwt', 'mu', 'mu_FT', 'parker']
+]
+labels = ['10m Walk', 'VAE', 'VAE (FT)', 'Multi-Activity']
+plt.legend(
+    handles,
+    labels,
+    title='Feature',
+    loc='center left',
+    bbox_to_anchor=(1.02, 0.5),  # Pushes it just outside the plot on the right
+    borderaxespad=0
+)
+plt.savefig("Healthy_NM_SVM_Classification.svg", format="svg", bbox_inches="tight", dpi=300)
+plt.show()
+
+# %% training on all data for healthy vs fshd vs DM`
+final_save_path = "NM_finetune_Healthy_FSHD_DM_FINAL.pth"
+vae_final_FSHD_DM = uNM.finetune_final_model_all_data(
+    dataset_paths=[FSHD_dataset, DM_dataset, OpenCap_healthy_datasets[0]],
+    joint_names=all_angles,
+    vae=model,
+    classifier=classifier_FSHD_DM,
+    device=device,
+    numJoints=numJoints,
+    time_steps=time_steps,
+    num_epochs=64,
+    scale_cache=scale_cache,
+    save_path=final_save_path,
+    batch_size=batch_size,
+    delta=8,
+    use_class_loss=False,
+    class_mapping=class_mapping,
+)
+# print the reconstruction MAE for loader_FSHD and loader_DM
+MAE_DM_pretrained, _ = uTraining.print_joint_reconstruction_mae_list(model, loader_DM, loader_DM, device, all_angles, analysis_angles)
+MAE_DM_finetuned, _ = uTraining.print_joint_reconstruction_mae_list(vae_final_FSHD_DM, loader_DM, loader_DM, device, all_angles, analysis_angles)
+MAE_FSHD_pretrained, _ = uTraining.print_joint_reconstruction_mae_list(model, loader_FSHD, loader_FSHD, device, all_angles, analysis_angles)
+MAE_FSHD_finetuned, _ = uTraining.print_joint_reconstruction_mae_list(vae_final_FSHD_DM, loader_FSHD, loader_FSHD, device, all_angles, analysis_angles)
+
+healthy_mus, FSHD_mus, DM_mus = uNM.get_NM_mu_strides(
+    vae_final_FSHD_DM, loader_NM, val_loader_OpenCap, device, add_meta=NM_features_path
+)
+
+ALL_healthy_mu_ft = uTraining.get_mu_values(
+    vae_final_FSHD_DM, train_loader_OpenCap_noWeighting, device
+)
+healthy_distance_avg_FSHD = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, healthy_mus)
+FSHD_distance_avg      = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, FSHD_mus)
+DM_distance_avg      = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, DM_mus)
+fig = uNM.plot_NM_vs_metric(
+    healthy_distance_avg_FSHD,
+    FSHD_distance_avg,
+    DM_distance_avg,
+    NM_file_path,
+    metric="Deviation from Mean Unimpaired",
+)
+fig.savefig("DMU_VAE_fine_tuned_FSHD_DM.svg", format="svg", bbox_inches="tight")
+
+
 # %%
 parkinsons_metadata_path = r"C:\Users\MoBL2\DATA\CleanedStrides\Boari_PD\Metadata.xlsx"
 healthy_mu_values = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
@@ -1232,4 +1510,146 @@ print("Paired T-Test (MAE): Validation")
 df_melted_val, significance_val, stats_val = uSurgery.compute_paired_ttest_muLevel(surgical_val_mae, z_mae_val_x, "MAE",
                                         dataset_tag="Validation", n_comparisons=2, dispersion="SD",
                                         savepath="zTransistor_vs_surgical_muLevel_comparison_Validation.svg")
+
+# %% stroke longitudinal analysis
+# go through the OpenCap_stroke dataset and compute distances for each subject
+healthy_mus = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
+stroke_subject_distances = uTraining.get_patient_mean_distances(
+    model, loader_OpenCap_stroke, device,
+    healthy_mus, condition="stroke", prepost=None, agg="mean")
+ordering = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4]
+# inverse mapping: week -> index in distances
+inv_order = {week: i for i, week in enumerate(ordering)}
+# reorder distances into week order
+distances_by_week = [stroke_subject_distances[inv_order[w]]
+                     for w in sorted(inv_order)]
+print("Stroke Subject Distances by Week:")
+for week, dist in enumerate(distances_by_week):
+    print(f"Week {week}: {dist}")
+
+# get age_matched mu values for the healthy subjects
+age_matched_mus = uTraining.agematched_mu_values(model, train_loader_healthy_noWeighting, device)
+# use get the mahalnobis distance from the age-matched mus for the stroke subjects
+stroke_age_matched_distances = uTraining.get_patient_mean_distances(
+    model, loader_OpenCap_stroke, device,
+    age_matched_mus, condition="stroke", prepost=None, agg="mean")
+# reorder distances into week order
+age_matched_distances_by_week = [stroke_age_matched_distances[inv_order[w]]
+                        for w in sorted(inv_order)]
+print("Stroke Subject Distances from Age-Matched Mus by Week:")
+for week, dist in enumerate(age_matched_distances_by_week):
+    print(f"Week {week}: {dist}")
+
+actual_weeks = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20]
+# print a graph of the distances by week with the actual weeks on the x-axis, and spaced out accordingly
+plt.figure(figsize=(10, 6))
+plt.plot(actual_weeks, distances_by_week, marker='o', label='From Mean Unimpaired Mus')
+plt.plot(actual_weeks, age_matched_distances_by_week, marker='o', label='From Age-Matched Mus')
+plt.xticks(actual_weeks)
+plt.xlabel("Week")
+plt.ylabel("Distance")
+plt.title("Stroke Subject Distances Over Weeks")
+plt.legend()
+plt.show()
+
+# make a casual moving average of 3 points for both distance sets and plot them
+window_size = 3
+def causal_moving_average(data, window_size):
+    data = np.asarray(data)
+    out = np.zeros_like(data, dtype=float)
+
+    for t in range(len(data)):
+        start = max(0, t - window_size + 1)
+        out[t] = data[start:t+1].mean()
+
+    return out
+smoothed_distances = causal_moving_average(distances_by_week, window_size)
+smoothed_age_matched_distances = causal_moving_average(age_matched_distances_by_week, window_size)
+plt.figure(figsize=(10, 6))
+plt.plot(actual_weeks, smoothed_distances, marker='o', label='Smoothed From Mean Unimpaired Mus')
+plt.plot(actual_weeks, smoothed_age_matched_distances, marker='o', label='Smoothed From Age-Matched Mus')
+plt.xticks(actual_weeks)
+plt.xlabel("Week")
+plt.ylabel("Distance")
+plt.title("Smoothed Stroke Subject Distances Over Weeks")
+plt.legend()
+plt.show()
+
+# %% age sanity check for DMU
+# get all the mus for the health val loader no opencap
+all_healthy_mus = uTraining.get_mu_values(
+    model, val_loader_healthy_noOpenCap, device
+)
+# get the distances for each subject
+val_subject_distances = uTraining.get_patient_mean_distances(
+    model, val_loader_noOpenCap, device,
+    all_healthy_mus, condition="stroke", prepost=None, agg="mean")
+
+# %% plot the distances against age for the healthy subjects in the val loader no opencap
+dist_and_age_dict = uTraining.get_patient_mean_distances_and_ages(model, train_loader_noWeighting, device, all_healthy_mus)
+# should be organized like: patient_data[pid] = (mean_distance, age_by_pid[pid])
+ages = []
+distances = []
+for pid, (dist, age) in dist_and_age_dict.items():
+    ages.append(age)
+    distances.append(dist)
+plt.figure(figsize=(10, 6))
+plt.scatter(ages, distances)
+plt.xlabel("Age")
+plt.ylabel("Distance from Mean Unimpaired Mus")
+plt.title("Distance from Mean Unimpaired Mus vs Age for Healthy Subjects")
+plt.show()
+
+
+# %% saving a prosthetic stride for visualization
+finetuned_ckpt = "finetuned_model.pth"
+prosthetic_path = r"C:\Users\MoBL2\DATA\CleanedStrides_Downhill_nocross_HRnorm"
+prosthetic_loader = makeDataset_no_split(prosthetic_path, all_angles)
+prosthetic_model = uModels.VariationalAutoEncoder(
+    input_dim, hidden_layers, z_dims,
+    dropout=dropout,
+    num_masked=joint_masks,
+    timepoint_mask=timepoint_masks,
+    use_gs_regressor=use_regression,
+    normalize=normalization_params
+).to(device)
+
+prosthetic_model.load_state_dict(torch.load(finetuned_ckpt, weights_only=True))
+out_dir = "prosthetic_stride_visualization"
+os.makedirs(out_dir, exist_ok=True)
+savepath_stride = os.path.join(out_dir, "prosthetic_stride.mot")
+savepath_recon = os.path.join(out_dir, "prosthetic_stride_reconstruction.mot")
+prosthetic_mu = save_random_stride(
+    model=prosthetic_model,
+    dataloader=prosthetic_loader,
+    joints=analysis_angles,          # IMPORTANT: include "time" as first column (your helper expects that)
+    savepath=savepath_stride,
+    savepath_recon=savepath_recon,
+    device=device,
+    from_all_batches=False,          # faster; samples from dataset directly
+    filter=False                     # set True if you want lowpass, but see note below
+)
+
+print("Saved:", savepath_stride)
+print("Saved:", savepath_recon)
+# print("mu shape:", tuple(prosthetic_mu.shape))
+# print("mu:", prosthetic_mu.detach().cpu().numpy())
+
+# %% visualizing the stroke reconstructions
+out_dir = "stroke_opencap_visualization"
+os.makedirs(out_dir, exist_ok=True)
+savepath_stride = os.path.join(out_dir, "stroke_stride.mot")
+savepath_recon = os.path.join(out_dir, "stroke_stride_reconstruction.mot")
+stroke_mu = save_random_stride(
+    model=model,
+    dataloader=loader_OpenCap_stroke,
+    joints=analysis_angles,          # IMPORTANT: include "time" as first column (your helper expects that)
+    savepath=savepath_stride,
+    savepath_recon=savepath_recon,
+    device=device,
+    from_all_batches=True,           # samples from the already-loaded batches; slower but allows filtering
+    filter=True                     # set True to lowpass filter the reconstructions; helps with OpenCap noise
+)
+print("Saved:", savepath_stride)
+print("Saved:", savepath_recon)
 

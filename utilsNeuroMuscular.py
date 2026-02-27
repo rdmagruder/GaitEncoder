@@ -17,6 +17,7 @@ import copy
 from utilsUniversalDatasets import makeSubsetLoaders, load_dataset, makeDataset_no_split_multiple
 import os
 import random
+from matplotlib.ticker import MaxNLocator
 
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
     vae.eval()
@@ -350,6 +351,10 @@ def plot_oneNM_vs_metric(healthy_dict, NM_dict, path_to_metadata_csv, metric="De
     ax.tick_params(axis='y', which='major', labelsize=20)
     ax.tick_params(axis='x', which='major', labelsize=24)
 
+    y_max = np.ceil(df_melted[metric].max())
+    ax.set_ylim(0, y_max)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+
     # Perform one-sided t-tests: Healthy vs FSHD and Healthy vs DM
     healthy_values = df_melted[df_melted["Condition"] == "Control"][metric]
     NM_values = df_melted[df_melted["Condition"] == tag][metric]
@@ -510,20 +515,8 @@ def plot_TFT_vs_distances_nonLinear(healthy_dict, FSHD_dict, DM_dict, path_to_me
 
     plt.show()
 
-def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_title=None, return_balanced_acc=True):
-    """
-    Perform 5-fold cross-validation using SVM on the given feature key.
-
-    Args:
-        subject_dicts (list): List of (label_str, subject_dict) tuples.
-        feature_key (str): Key inside each subject dict to extract features from.
-        label_map (dict): Mapping from label names to integers.
-        class_names (list): List of class names in correct order.
-        plot_title (str): Optional plot title for confusion matrix.
-
-    Returns:
-        tuple: (accuracy, weighted_f1_score)
-    """
+def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names,
+                       plot_title=None, return_balanced_acc=True):
 
     seed = 42
     random.seed(seed)
@@ -531,35 +524,53 @@ def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    X, y = [], []
+    X, y, pids = [], [], []
 
+    # --- BUILD DATA WITH PID TRACKING ---
     for label_str, subj_dict in subject_dicts:
-        for sample in subj_dict.values():
+        for pid, sample in subj_dict.items():
             X.append(sample[feature_key])
             y.append(label_map[label_str])
+            pids.append(pid)
 
     X = np.array(X)
     y = np.array(y)
+    pids = np.array(pids)
 
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    all_y_true, all_y_pred = [], []
 
-    for train_index, test_index in skf.split(X, y):
+    all_y_true, all_y_pred = [], []
+    all_rows = []
+
+    # --- CV LOOP ---
+    for fold_idx, (train_index, test_index) in enumerate(skf.split(X, y), start=1):
         X_train, X_test = X[train_index], X[test_index]
         y_train, y_test = y[train_index], y[test_index]
+        pid_test = pids[test_index]
 
         clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
         clf.fit(X_train, y_train)
         y_pred = clf.predict(X_test)
 
-        all_y_true.extend(y_test)
-        all_y_pred.extend(y_pred)
+        all_y_true.extend(y_test.tolist())
+        all_y_pred.extend(y_pred.tolist())
 
-    # Plot confusion matrix
+        # --- STORE PER-PID RESULTS ---
+        for pid, yt, yp in zip(pid_test, y_test, y_pred):
+            all_rows.append({
+                "pid": pid,
+                "fold": fold_idx,
+                "y_true": int(yt),
+                "y_pred": int(yp)
+            })
+
+    # --- CONFUSION MATRIX ---
     cm = confusion_matrix(all_y_true, all_y_pred)
     plt.figure(figsize=(6, 5))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=class_names, yticklabels=class_names)
+    sns.heatmap(
+        cm, annot=True, fmt='d', cmap='Blues',
+        xticklabels=class_names, yticklabels=class_names
+    )
     plt.xlabel('Predicted')
     plt.ylabel('True')
     plt.title(plot_title or f'5-Fold CV Confusion Matrix: {feature_key}')
@@ -567,10 +578,12 @@ def run_feature_svm_cv(subject_dicts, feature_key, label_map, class_names, plot_
     plt.tight_layout()
     plt.show()
 
-    # Classification report
+    df_preds = pd.DataFrame(all_rows).sort_values(["fold", "pid"]).reset_index(drop=True)
+
+    # --- RETURN ---
     if return_balanced_acc:
         score = balanced_accuracy_score(all_y_true, all_y_pred)
-        return score, None  # second value is None since you're not using F1
+        return score, df_preds
     else:
         report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
         acc = report['accuracy']
@@ -668,7 +681,18 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
         )
 
         # Build subject dicts for TRAIN and VAL, matching your class set
-        if 'Healthy' in class_names and 'DM' in class_names:
+        if 'Healthy' in class_names and 'FSHD' in class_names and 'DM' in class_names:
+            subject_dicts_FT_train = [
+                ('Healthy', healthy_mu_FT_tr),
+                ('FSHD', FSHD_mu_FT_tr),
+                ('DM', DM_mu_FT_tr),
+            ]
+            subject_dicts_FT_val = [
+                ('Healthy', healthy_mu_FT_val),
+                ('FSHD', FSHD_mu_FT_val),
+                ('DM', DM_mu_FT_val),
+            ]
+        elif 'Healthy' in class_names and 'DM' in class_names:
             subject_dicts_FT_train = [
                 ('Healthy', healthy_mu_FT_tr),
                 ('DM', DM_mu_FT_tr),

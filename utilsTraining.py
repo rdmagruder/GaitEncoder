@@ -11,6 +11,7 @@ import time
 import torch.nn.functional as F
 import gc
 import os
+import re
 
 
 # Define training loop function
@@ -935,7 +936,7 @@ def agematched_mu_values(vae, data_loader, device):
             _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
-            if metadata[i]['subjectTags'] == '[\'healthy\']' and 72 >= metadata[i]['age'] >= 62:
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 77 >= metadata[i]['age'] >= 57:
                 agematched_mu_values.append(mu[i].cpu().numpy())
 
     return np.array(agematched_mu_values)
@@ -983,7 +984,7 @@ def get_patient_mean_distances_agematched(vae, data_loader, device, healthy_mus,
             _, _, mu, _, _ = vae(features, use_reparam=False)
 
         for i in range(len(metadata)):
-            if metadata[i]['subjectTags'] == '[\'healthy\']' and 72 >= metadata[i]['age'] >= 62:
+            if metadata[i]['subjectTags'] == '[\'healthy\']' and 77 >= metadata[i]['age'] >= 57:
                 pid = metadata[i]['patientId']
                 mu_i = mu[i].cpu().numpy()
                 d = get_normalized_mahalanobis_distance(mu_i, healthy_mus)
@@ -998,6 +999,54 @@ def get_patient_mean_distances_agematched(vae, data_loader, device, healthy_mus,
             patient_distances.append(np.median(ds))
 
     return np.array(patient_distances)
+
+def get_patient_mean_distances_and_ages(vae, data_loader, device, healthy_mus, agg="mean"):
+    vae.eval()
+    dmu_by_pid = defaultdict(list)
+    age_by_pid = {}
+
+    for batch in data_loader:
+        features, metadata = batch['features'], batch['metadata']
+        features = features.to(device)
+
+        with torch.no_grad():
+            _, _, mu, _, _ = vae(features, use_reparam=False)
+
+        for i in range(len(metadata)):
+            tags = metadata[i]['subjectTags']  # e.g., ['healthy']
+            tags_prepost = metadata[i]['prepost']  # e.g., 'on'
+            pid = metadata[i]['patientId']
+            age = metadata[i]['age']
+
+            mu_i = mu[i].cpu().numpy()
+            d = get_normalized_mahalanobis_distance(mu_i, healthy_mus)
+            dmu_by_pid[pid].append(float(d))
+
+            # Ensure each participant has a single consistent age
+            if pid in age_by_pid:
+                if re.match(r"^P\d{3}$", pid):
+                    if age_by_pid[pid].is_integer():  # Check if pid is in the format "P###"
+                        if abs(age_by_pid[pid] - age) <= 2:  # Allow age difference of ±1 so long as the age_by_pid is a whole number (i.e., the age is consistent across visits)
+                            # Take the average of the two ages
+                            age_by_pid[pid] = (age_by_pid[pid] + age) / 2
+                        else:
+                            raise ValueError(f"Inconsistent ages for PID {pid}: {age_by_pid[pid]} and {age}")
+                else:
+                    assert age_by_pid[pid] == age, f"Inconsistent ages for PID {pid}: {age_by_pid[pid]} and {age}"
+            else:
+                age_by_pid[pid] = age
+
+    # Combine distances and ages into a single dictionary
+    patient_data = {}
+    for pid, ds in dmu_by_pid.items():
+        ds = np.asarray(ds, dtype=float)
+        if agg == "median":
+            mean_distance = np.median(ds)
+        else:  # default to mean
+            mean_distance = ds.mean()
+        patient_data[pid] = (mean_distance, age_by_pid[pid])
+
+    return patient_data
 
 def get_gait_speeds(data_loader, condition=None, prepost=None, agg="mean"):
     gait_speeds_by_pid = defaultdict(list)
@@ -1032,7 +1081,7 @@ def get_agematched_gait_speeds(data_loader, agg="mean"):
         for i in range(len(metadata)):
             if (
                 metadata[i]['subjectTags'] == '[\'healthy\']'
-                and 72 >= metadata[i]['age'] >= 62
+                and 77 >= metadata[i]['age'] >= 57
             ):
                 pid = metadata[i]['patientId']
                 gait_speeds_by_pid[pid].append(metadata[i]['gait_speed'])

@@ -42,8 +42,8 @@ def load_subject_data(subject_folder):
     """
     Load metadata.csv and dataframe.csv for a single subject.
     """
-    dataframe_file = next(Path(subject_folder).glob("*_DataFrame.csv"), None)
-    metadata_file = next(Path(subject_folder).glob("*_MetaData.csv"), None)
+    dataframe_file = next(Path(subject_folder).glob("*DataFrame*.csv"), None)
+    metadata_file = next(Path(subject_folder).glob("*MetaData*.csv"), None)
 
     # Ensure both files exist
     if dataframe_file and metadata_file:

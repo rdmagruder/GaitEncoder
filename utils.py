@@ -85,21 +85,25 @@ def save_random_stride(model, dataloader, joints, savepath, savepath_recon, devi
         item = ds[ds_idx]  # expects {"features": (S,T,D), "metadata": ...}
 
         feats = item["features"]                 # (num_strides, T, D)
-        s_idx = secrets.randbelow(feats.shape[0])
-        stride_data = feats[s_idx]
-
         meta = item["metadata"]
-        try:
-            stride_metadata = meta.iloc[s_idx]   # per-stride metadata (DataFrame)
-        except Exception:
-            stride_metadata = meta               # per-subject metadata
+        if feats.ndim == 3:
+            s_idx = secrets.randbelow(feats.shape[0])
+            stride_data = feats[s_idx]
+            try:
+                stride_metadata = meta.iloc[s_idx]
+            except Exception:
+                stride_metadata = meta
+        elif feats.ndim == 2:
+            stride_data = feats
+            stride_metadata = meta
 
-    print(f"Stride Data Shape: {stride_data.shape}")
+        else:
+            raise ValueError(f"Unexpected feats shape: {feats.shape}")
 
     # ----- forward pass -----
     model.eval()
     with torch.no_grad():
-        reconstructed_data, _, mu, _, _ = model(stride_data.unsqueeze(0).to(device))
+        reconstructed_data, _, mu, _, _ = model(stride_data.unsqueeze(0).to(device).contiguous(), use_reparam=False)
         reconstructed_data = reconstructed_data.view(-1, 24, 32).cpu().numpy().squeeze()
         stride_data = stride_data.cpu().numpy().squeeze()
 
