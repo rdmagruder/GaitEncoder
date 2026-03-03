@@ -27,6 +27,8 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 from sklearn.model_selection import GroupKFold
 import joblib
+import csv
+from datetime import datetime
 from collections import defaultdict
 
 # Import joint names & loaders & model builder from script 1
@@ -965,6 +967,24 @@ def mlp_kcf_recommendations_loso_traversal(
     print(f"  max regret    = {regrets.max():.3f}")
     return recs
 
+# helpers
+def append_row(csv_path, row_dict, fieldnames=None):
+    """
+    Append a single dict row to csv_path.
+    If file doesn't exist, create it and write header.
+    """
+    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+    file_exists = os.path.isfile(csv_path)
+
+    # Decide header
+    if fieldnames is None:
+        fieldnames = list(row_dict.keys())
+
+    with open(csv_path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            w.writeheader()
+        w.writerow(row_dict)
 
 # -----------------------------------------------------------------------------
 # Main
@@ -1029,71 +1049,71 @@ def main(args):
     y_kcf_all = np.concatenate(kcf_list)
     pid_all = np.array(pid_list)
 
-    # 3) Arithmetic traversal analysis
-    print("\n[3/5] Arithmetic (global-mean) traversal analysis:")
-    subject_loso_global_traversal_analysis(
-        vae_model,
-        patient_data,
-        levels=tuple(range(1, args.num_levels + 1)),
-        src_level=args.src_level
-    )
-
-    # Baseline regret for fixed clinical level
-    baseline_regret_simple(
-        damp_all=damp_all,
-        y_kcf_all=y_kcf_all,
-        pid_all=pid_all,
-        strategy="fixed",
-        fixed_level=args.src_level,
-    )
-
-    # Baseline regret for subject-specific clinic-like choices around ~0.8
-    baseline_regret_clinic_like(
-        damp_all=damp_all,
-        y_kcf_all=y_kcf_all,
-        pid_all=pid_all,
-        clinic_levels_dict=CLINIC_BASELINE_LEVELS,
-    )
-
-
-    # 4) MLP traversal: build pairs, GroupKFold CV, full training
-    print("\n[4/5] Building traversal pairs and running MLP CV...")
-    X_pairs, Y_pairs, pid_pairs, z_dim, input_dim_trav = build_traversal_pairs(
-        mu_dict, num_levels=args.num_levels
-    )
-
-    _ = groupkfold_mlp_cv(
-        X_pairs,
-        Y_pairs,
-        pid_pairs,
-        z_dim=z_dim,
-        input_dim=input_dim_trav,
-        hidden_dim=args.mlp_hidden_dim,
-        num_epochs=args.mlp_epochs,
-        batch_size=args.mlp_batch_size,
-        lr=args.mlp_lr,
-        weight_decay=args.mlp_weight_decay,
-        n_splits=args.cv_splits
-    )
-
-    # 4b) LOSO traversal + LOSO KCF recommendation
-    print("\n[4+5/5] LOSO traversal + LOSO KCF recommendation...")
-    mlp_kcf_recs = mlp_kcf_recommendations_loso_traversal(
-        X_pairs=X_pairs,
-        Y_pairs=Y_pairs,
-        pid_pairs=pid_pairs,
-        patient_data=patient_data,
-        mu_dict=mu_dict,
-        kcf_reg_dir=args.kcf_reg_dir,
-        num_levels=args.num_levels,
-        src_level=args.src_level,
-        use_weight=True,
-        hidden_dim=args.mlp_hidden_dim,
-        num_epochs=args.mlp_epochs,
-        batch_size=args.mlp_batch_size,
-        lr=args.mlp_lr,
-        weight_decay=args.mlp_weight_decay,
-    )
+    # # 3) Arithmetic traversal analysis
+    # print("\n[3/5] Arithmetic (global-mean) traversal analysis:")
+    # subject_loso_global_traversal_analysis(
+    #     vae_model,
+    #     patient_data,
+    #     levels=tuple(range(1, args.num_levels + 1)),
+    #     src_level=args.src_level
+    # )
+    #
+    # # Baseline regret for fixed clinical level
+    # baseline_regret_simple(
+    #     damp_all=damp_all,
+    #     y_kcf_all=y_kcf_all,
+    #     pid_all=pid_all,
+    #     strategy="fixed",
+    #     fixed_level=args.src_level,
+    # )
+    #
+    # # Baseline regret for subject-specific clinic-like choices around ~0.8
+    # baseline_regret_clinic_like(
+    #     damp_all=damp_all,
+    #     y_kcf_all=y_kcf_all,
+    #     pid_all=pid_all,
+    #     clinic_levels_dict=CLINIC_BASELINE_LEVELS,
+    # )
+    #
+    #
+    # # 4) MLP traversal: build pairs, GroupKFold CV, full training
+    # print("\n[4/5] Building traversal pairs and running MLP CV...")
+    # X_pairs, Y_pairs, pid_pairs, z_dim, input_dim_trav = build_traversal_pairs(
+    #     mu_dict, num_levels=args.num_levels
+    # )
+    #
+    # _ = groupkfold_mlp_cv(
+    #     X_pairs,
+    #     Y_pairs,
+    #     pid_pairs,
+    #     z_dim=z_dim,
+    #     input_dim=input_dim_trav,
+    #     hidden_dim=args.mlp_hidden_dim,
+    #     num_epochs=args.mlp_epochs,
+    #     batch_size=args.mlp_batch_size,
+    #     lr=args.mlp_lr,
+    #     weight_decay=args.mlp_weight_decay,
+    #     n_splits=args.cv_splits
+    # )
+    #
+    # # 4b) LOSO traversal + LOSO KCF recommendation
+    # print("\n[4+5/5] LOSO traversal + LOSO KCF recommendation...")
+    # mlp_kcf_recs = mlp_kcf_recommendations_loso_traversal(
+    #     X_pairs=X_pairs,
+    #     Y_pairs=Y_pairs,
+    #     pid_pairs=pid_pairs,
+    #     patient_data=patient_data,
+    #     mu_dict=mu_dict,
+    #     kcf_reg_dir=args.kcf_reg_dir,
+    #     num_levels=args.num_levels,
+    #     src_level=args.src_level,
+    #     use_weight=True,
+    #     hidden_dim=args.mlp_hidden_dim,
+    #     num_epochs=args.mlp_epochs,
+    #     batch_size=args.mlp_batch_size,
+    #     lr=args.mlp_lr,
+    #     weight_decay=args.mlp_weight_decay,
+    # )
 
     # print("\n[4b/5] Training final traversal MLP on all pairs...")
     # mlp_model = train_mlp_full(
@@ -1120,6 +1140,90 @@ def main(args):
     #     src_level=args.src_level,
     #     use_weight=True,
     # )
+
+    results_rows = []
+
+    # build once
+    X_pairs, Y_pairs, pid_pairs, z_dim, input_dim_trav = build_traversal_pairs(
+        mu_dict, num_levels=args.num_levels
+    )
+
+    for src_level in range(1, args.num_levels + 1):
+        print("\n" + "=" * 80)
+        print(f"[Traversal regret loop] src_level = {src_level}")
+        print("=" * 80)
+
+        # ---- Clinical regret: fixed baseline ----
+        clinical_recs = baseline_regret_simple(
+            damp_all=damp_all,
+            y_kcf_all=y_kcf_all,
+            pid_all=pid_all,
+            strategy="fixed",
+            fixed_level=src_level,
+        )
+
+        if clinical_recs:
+            regs = np.array([r["regret"] for r in clinical_recs], dtype=float)
+
+            # per-subject rows (optional)
+            for r in clinical_recs:
+                results_rows.append({
+                    "run_tag": args.run_tag,
+                    "stage": "regret",
+                    "method": "clinical_fixed_level",
+                    "src_level": int(src_level),
+                    "pid": str(r["pid"]),
+                    "rec_level": int(r["rec_level"]),
+                    "true_best_level": int(r["true_best_level"]),
+                    "regret": float(r["regret"]),
+                    "true_rec_kcf": float(r["true_rec_kcf"]),
+                    "true_best_kcf": float(r["true_best_kcf"]),
+                })
+
+            # global summary (either append to results_rows OR write to csv, but avoid double-writing)
+            append_row(args.results_csv, {
+                "run_tag": args.run_tag,
+                "stage": "regret",
+                "method": "clinical_fixed_level",
+                "src_level": int(src_level),
+                "pid": "GLOBAL",
+                "regret_mean": float(regs.mean()),
+                "regret_median": float(np.median(regs)),
+                "regret_max": float(regs.max()),
+                "n_subjects": int(len(regs)),
+            })
+
+        # ---- Latent traversal regret ----
+        latent_recs = mlp_kcf_recommendations_loso_traversal(
+            X_pairs=X_pairs,
+            Y_pairs=Y_pairs,
+            pid_pairs=pid_pairs,
+            patient_data=patient_data,
+            mu_dict=mu_dict,
+            kcf_reg_dir=args.kcf_reg_dir,
+            num_levels=args.num_levels,
+            src_level=src_level,
+            use_weight=True,
+            hidden_dim=args.mlp_hidden_dim,
+            num_epochs=args.mlp_epochs,
+            batch_size=args.mlp_batch_size,
+            lr=args.mlp_lr,
+            weight_decay=args.mlp_weight_decay,
+        )
+
+        if latent_recs:
+            regs = np.array([r["regret"] for r in latent_recs], dtype=float)
+            append_row(args.results_csv, {
+                "run_tag": args.run_tag,
+                "stage": "regret",
+                "method": "latent_traversal_loso_mlp",
+                "src_level": int(src_level),
+                "pid": "GLOBAL",
+                "regret_mean": float(regs.mean()),
+                "regret_median": float(np.median(regs)),
+                "regret_max": float(regs.max()),
+                "n_subjects": int(len(regs)),
+            })
 
     print("\nDone.")
 
@@ -1193,6 +1297,18 @@ if __name__ == "__main__":
         type=int,
         default=5,
         help="Number of GroupKFold splits for traversal MLP CV"
+    )
+    parser.add_argument(
+        "--results_csv",
+        type=str,
+        default="latent_traversal_results_summary.csv",
+        help="CSV path to append regret results"
+    )
+    parser.add_argument(
+        "--run_tag",
+        type=str,
+        default="run0",
+        help="String tag to identify this run in the results CSV"
     )
 
     args = parser.parse_args()

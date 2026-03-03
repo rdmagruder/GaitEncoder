@@ -28,6 +28,8 @@ import matplotlib
 matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
 import seaborn as sns
+import csv
+from datetime import datetime
 
 from sklearn.model_selection import KFold
 import joblib
@@ -270,7 +272,8 @@ def combine_patient_data(patient_data):
 def load_pretrained_model(
         model_path, mean_path, std_path,
         input_dim, hidden_layers, z_dims,
-        dropout=0.1, use_gs_regressor=True
+        dropout=0.1, use_gs_regressor=True,
+        random_init=False
 ):
     """
     Load pre-trained VAE model and normalization parameters.
@@ -290,52 +293,61 @@ def load_pretrained_model(
         normalize=(mean, std)
     ).to(device)
 
-    try:
-        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
-    except TypeError:
-        model.load_state_dict(torch.load(model_path, map_location=device))
+    if not random_init:
+        try:
+            model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+        except TypeError:
+            model.load_state_dict(torch.load(model_path, map_location=device))
+        print("Loaded pretrained weights.")
+    else:
+        print("Using RANDOMLY initialized weights (no pretrained loading).")
 
     return model, mean, std
 
 
-def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True):
+def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True, random_init=False):
     """
     Unfreeze:
         - last encoder block
         - μ/logvar heads
         - entire decoder (lower LR)
     """
-    for p in model.parameters():
-        p.requires_grad = False
+    if not random_init:
+        for p in model.parameters():
+            p.requires_grad = False
 
-    enc_last_block = model.encoder.layers[-4:]
-    for layer in enc_last_block:
-        for p in layer.parameters():
+        enc_last_block = model.encoder.layers[-4:]
+        for layer in enc_last_block:
+            for p in layer.parameters():
+                p.requires_grad = True
+
+        for p in model.encoder.fc_mu.parameters():
+            p.requires_grad = True
+        for p in model.encoder.fc_log_var.parameters():
             p.requires_grad = True
 
-    for p in model.encoder.fc_mu.parameters():
-        p.requires_grad = True
-    for p in model.encoder.fc_log_var.parameters():
-        p.requires_grad = True
-
-    decoder_params = []
-    for p in model.decoder.parameters():
-        p.requires_grad = True
-        decoder_params.append(p)
-
-    enc_head_params = list(model.encoder.fc_mu.parameters()) + \
-                      list(model.encoder.fc_log_var.parameters()) + \
-                      [p for layer in enc_last_block for p in layer.parameters()]
-
-    param_groups = [
-        {'params': enc_head_params, 'lr': lr_main},
-        {'params': decoder_params, 'lr': lr_decoder},
-    ]
-
-    if use_reg_head:
-        for p in model.gait_speed_regressor.parameters():
+        decoder_params = []
+        for p in model.decoder.parameters():
             p.requires_grad = True
-        param_groups.append({'params': model.gait_speed_regressor.parameters(), 'lr': lr_main})
+            decoder_params.append(p)
+
+        enc_head_params = list(model.encoder.fc_mu.parameters()) + \
+                          list(model.encoder.fc_log_var.parameters()) + \
+                          [p for layer in enc_last_block for p in layer.parameters()]
+
+        param_groups = [
+            {'params': enc_head_params, 'lr': lr_main},
+            {'params': decoder_params, 'lr': lr_decoder},
+        ]
+
+        if use_reg_head:
+            for p in model.gait_speed_regressor.parameters():
+                p.requires_grad = True
+            param_groups.append({'params': model.gait_speed_regressor.parameters(), 'lr': lr_main})
+    else:
+        for p in model.parameters():
+            p.requires_grad = True
+        param_groups = [{'params': model.parameters(), 'lr': lr_main}]
 
     optimizer = torch.optim.Adam(param_groups, weight_decay=1e-6)
     return optimizer
@@ -349,7 +361,7 @@ def finetune_model(
         save_path="finetuned_model.pth",
         plot_loss=False
 ):
-    optimizer = set_finetune_params(model, lr_main=learning_rate, lr_decoder=learning_rate / 10)
+    optimizer = set_finetune_params(model, lr_main=learning_rate, lr_decoder=learning_rate / 10, random_init=args.random_init)
     scale_cache = (alpha, beta, gamma, "MAE")
 
     print(f"\nFine-tuning model for {num_epochs} epochs...")
@@ -370,9 +382,9 @@ def finetune_model(
             plt.title("Final fine-tuning: validation loss per epoch")
             plt.grid(True, alpha=0.3)
             plt.tight_layout()
-            plt.savefig("finetune_val_loss.png", dpi=150, bbox_inches="tight")
+            plt.savefig("finetune_val_loss.svg", dpi=150, bbox_inches="tight")
             plt.close()
-            print("Validation loss curve saved to finetune_val_loss.png")
+            print("Validation loss curve saved to finetune_val_loss.svg")
         except Exception as e:
             print(f"Warning: could not plot validation loss: {e}")
 
@@ -400,10 +412,10 @@ def cross_validate_vae_hyperparams(
     """
     print("\n[CV] Starting 5-fold cross-validation over VAE hyperparameters...")
 
-    alpha_list = [6]
+    alpha_list = [2, 4, 6, 8]
     beta_list = [1]
-    gamma_list = [0.1]
-    lr_list = [5e-4]
+    gamma_list = [0.1, 1]
+    lr_list = [1e-4, 5e-4, 1e-3]
 
     n_strides = combined_features.shape[0]
     indices = np.arange(n_strides)
@@ -411,7 +423,7 @@ def cross_validate_vae_hyperparams(
     kf = KFold(n_splits=5, shuffle=True, random_state=42)
 
     best_config = None
-    best_cv_loss = float("inf")
+    best_cv_mae = float("inf")
 
     for alpha in alpha_list:
         for beta in beta_list:
@@ -419,7 +431,7 @@ def cross_validate_vae_hyperparams(
                 for lr in lr_list:
                     combo_name = f"alpha={alpha}, beta={beta}, gamma={gamma}, lr={lr}"
                     print(f"\n[CV] Evaluating hyperparameters: {combo_name}")
-                    fold_losses = []
+                    fold_maes = []
 
                     for fold_idx, (train_idx, val_idx) in enumerate(kf.split(indices)):
                         print(f"  Fold {fold_idx + 1}/5")
@@ -453,7 +465,7 @@ def cross_validate_vae_hyperparams(
                         )
 
                         scale_cache = (alpha, beta, gamma, "MAE")
-                        tmp_path = "soidontfuckitup/tmp_cv_vae.pth"
+                        tmp_path = f"soidontfuckitup/tmp_cv_vae{fold_idx}.pth"
 
                         _, val_losses, _ = uTraining.train_vae_save_best(
                             model_copy, optimizer, train_loader, val_loader, device,
@@ -461,16 +473,23 @@ def cross_validate_vae_hyperparams(
                             TIME_STEPS_PER_STRIDE, num_epochs, scale_cache, tmp_path,
                             label_key='prepost'
                         )
+                        try:
+                            best_state = torch.load(tmp_path, map_location=device, weights_only=True)
+                        except TypeError:
+                            best_state = torch.load(tmp_path, map_location=device)
+                        model_copy.load_state_dict(best_state)
 
-                        best_val = float(np.min(val_losses))
-                        fold_losses.append(best_val)
-                        print(f"    Best val loss this fold: {best_val:.6f}")
+                        mae_list = compute_reconstruction_mae(model_copy, val_features[0], JOINT_NAMES)
+                        fold_mae = float(mae_list.mean())
+                        fold_maes.append(fold_mae)
 
-                    mean_cv_loss = float(np.mean(fold_losses))
-                    print(f"[CV] Hyperparameters {combo_name} → mean best val loss = {mean_cv_loss:.6f}")
+                        print(f"    Fold {fold_idx + 1} → best val MAE (angles) = {fold_mae:.6f} degrees")
 
-                    if mean_cv_loss < best_cv_loss:
-                        best_cv_loss = mean_cv_loss
+                    mean_cv_mae = float(np.mean(fold_maes))
+                    print(f"[CV] Hyperparameters {combo_name} → mean fold recon MAE = {mean_cv_mae:.6f}")
+
+                    if mean_cv_mae < best_cv_mae:
+                        best_cv_mae = mean_cv_mae
                         best_config = {
                             "alpha": alpha,
                             "beta": beta,
@@ -483,7 +502,7 @@ def cross_validate_vae_hyperparams(
     print(f"  beta  = {best_config['beta']}")
     print(f"  gamma = {best_config['gamma']}")
     print(f"  lr    = {best_config['lr']}")
-    print(f"  mean best val loss = {best_cv_loss:.6f}")
+    print(f"  mean best val loss = {best_cv_mae:.6f}")
 
     return best_config
 
@@ -610,7 +629,7 @@ def compute_umap_diagnostics(model, combined_features, combined_metadata, model_
             mu_all, subj_labels,
             title=f"UMAP of μ colored by Subject ID: {model_flag}",
             legend="Subject ID",
-            filename=f"umap_subject_{model_flag}.png"
+            filename=f"umap_subject_{model_flag}.svg"
         )
 
     if 'prepost' in combined_metadata.columns:
@@ -619,7 +638,7 @@ def compute_umap_diagnostics(model, combined_features, combined_metadata, model_
             mu_all, damp_labels,
             title=f"UMAP of μ colored by Dampening: {model_flag}",
             legend="Dampening",
-            filename=f"umap_dampening_{model_flag}.png"
+            filename=f"umap_dampening_{model_flag}.svg"
         )
 
     if 'gait_speed' in combined_metadata.columns:
@@ -628,7 +647,7 @@ def compute_umap_diagnostics(model, combined_features, combined_metadata, model_
             mu_all, speed_labels,
             title=f"UMAP of μ colored by Speed: {model_flag}",
             legend="Speed",
-            filename=f"umap_speed_{model_flag}.png"
+            filename=f"umap_speed_{model_flag}.svg"
         )
 
 
@@ -697,7 +716,7 @@ def loso_regression(
         mu, y, pids,
         covariates=None,
         title="LOSO KCF prediction",
-        fig_name="loso_kcf_regression.png",
+        fig_name="loso_kcf_regression.svg",
         save_dir=None,
         model_tag="mu"
 ):
@@ -767,7 +786,6 @@ def loso_regression(
     le = LabelEncoder()
     pid_encoded = le.fit_transform(pid_all)
     classes = le.classes_
-
     cmap = plt.get_cmap('tab10' if len(classes) <= 10 else 'tab20')
 
     plt.figure(figsize=(6, 5))
@@ -820,10 +838,8 @@ def loso_regression(
     plt.savefig(fig_name, dpi=150)
     plt.close()
 
-
     pid_colors = make_pid_color_map(pid_all)
 
-    # Per-patient grid
     plot_loso_per_patient_subplots(
         y_true=y_true,
         y_pred=y_pred,
@@ -832,8 +848,6 @@ def loso_regression(
         fig_name=fig_name.replace(".png", "_per_patient.png"),
         title_prefix=title
     )
-
-    # Overlay plot
     plot_loso_overlay_regressions(
         y_true=y_true,
         y_pred=y_pred,
@@ -899,7 +913,7 @@ def loso_regression_kinematics_baseline(
         X, y, pids,
         covariates=None,
         title="Baseline LOSO: kinematics → KCF",
-        fig_name="loso_kcf_baseline.png",
+        fig_name="loso_kcf_baseline.svg",
         xlabel="True KCF",
         ylabel="Predicted KCF"
 ):
@@ -1009,7 +1023,7 @@ def loso_regression_kinematics_baseline(
 def plot_loso_per_patient_subplots(
         y_true, y_pred, pid_all,
         pid_colors,
-        fig_name="loso_kcf_per_patient.png",
+        fig_name="loso_kcf_per_patient.svg",
         title_prefix="LOSO KCF"
 ):
     """
@@ -1081,7 +1095,7 @@ def plot_loso_per_patient_subplots(
 def plot_loso_overlay_regressions(
         y_true, y_pred, pid_all,
         pid_colors,
-        fig_name="loso_kcf_overlay.png",
+        fig_name="loso_kcf_overlay.svg",
         title="LOSO KCF prediction (overlay)"
 ):
     """
@@ -1196,7 +1210,8 @@ def main(args):
     std_path = os.path.join("Final_model_VAE", "std_v01.npy")
 
     model, mean, std = load_pretrained_model(
-        model_path, mean_path, std_path, input_dim, hidden_layers, z_dims
+        model_path, mean_path, std_path, input_dim, hidden_layers, z_dims,
+        random_init=args.random_init
     )
     pretrained_state = copy.deepcopy(model.state_dict())
     print(f"  Model loaded successfully from {model_path}")
@@ -1229,14 +1244,15 @@ def main(args):
 
     if not loaded_finetuned_from_disk:
         print("\n[3/6] Running 5-fold CV for VAE fine-tuning hyperparameters...")
-        if args.skip_finetuning:
+        if args.skip_crossval:
             print("  Skipping fine-tuning and CV (--skip_finetuning flag set)")
             best_config = {
                 "alpha": 6,
                 "beta": 1,
-                "gamma": 0.1,
-                "lr": args.learning_rate,
+                "gamma": 0.0,
+                "lr": 5e-4,
             }
+            print("  Using default hyperparameters:", best_config)
         else:
             best_config = cross_validate_vae_hyperparams(
                 base_model=model,
@@ -1307,7 +1323,7 @@ def main(args):
         pid_all,
         covariates=None,
         title="LOSO KCF prediction from latent μ",
-        fig_name="loso_kcf_latent_only.png",
+        fig_name="loso_kcf_latent_only.svg",
         save_dir=args.kcf_reg_dir,
         model_tag="mu_only"
     )
@@ -1319,7 +1335,7 @@ def main(args):
         pid_all,
         covariates=cov_all,
         title="LOSO KCF prediction from latent μ + weight",
-        fig_name="loso_kcf_latent_plus_weight.png",
+        fig_name="loso_kcf_latent_plus_weight.svg",
         save_dir=args.kcf_reg_dir,
         model_tag="mu_plus_weight"
     )
@@ -1335,7 +1351,7 @@ def main(args):
         pid_kcf,
         covariates=None,
         title="Baseline LOSO: kinematics → KCF",
-        fig_name="loso_kcf_baseline.png",
+        fig_name="loso_kcf_baseline.svg",
     )
 
 
@@ -1348,7 +1364,6 @@ def main(args):
     print(f"  Kinematics (baseline): R² = {r2_base:.4f}, r = {r_base:.4f}")
     print(f"KCF regressors saved in: {args.kcf_reg_dir}")
     print("=" * 80)
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -1384,6 +1399,11 @@ if __name__ == "__main__":
         help="Skip fine-tuning and only perform LOSO regression with pre-trained model"
     )
     parser.add_argument(
+        "--skip_crossval",
+        action="store_true",
+        help="Skip hyperparameter cross-validation and use default/fixed hyperparameters for fine-tuning"
+    )
+    parser.add_argument(
         "--skip_loso",
         action="store_true",
         help="Skip LOSO regression and only run VAE fine-tuning + diagnostics"
@@ -1398,6 +1418,11 @@ if __name__ == "__main__":
         type=str,
         default="finetuning_KCF",
         help="Directory to save LOSO KCF regressors (default: finetuning_KCF)"
+    )
+    parser.add_argument(
+        "--random_init",
+        action="store_true",
+        help="If set, do NOT load pretrained weights (random initialization)."
     )
 
     args = parser.parse_args()
