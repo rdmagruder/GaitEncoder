@@ -1575,6 +1575,333 @@ plt.title("Smoothed Stroke Subject Distances Over Weeks")
 plt.legend()
 plt.show()
 
+# %% stroke longitudinal greedy joint impact analysis (OpenCap stroke only)
+healthy_mus_longitudinal = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
+
+# Build normative donor template: mean healthy trajectory at each time point/joint.
+healthy_feature_batches = []
+for healthy_batch in train_loader_healthy_noWeighting:
+    healthy_feature_batches.append(healthy_batch['features'])
+healthy_feature_tensor = torch.cat(healthy_feature_batches, dim=0)  # (N, T, J)
+healthy_mean_trajectory = healthy_feature_tensor.mean(dim=0).to(device)  # (T, J)
+healthy_std_trajectory = healthy_feature_tensor.std(dim=0, unbiased=True).to(device)  # (T, J)
+
+stroke_metadata = loader_OpenCap_stroke.dataset.metadata.reset_index(drop=True).copy()
+stroke_features_np = loader_OpenCap_stroke.dataset.features
+
+if 'prepost' not in stroke_metadata.columns:
+    raise ValueError("Longitudinal stroke metadata must include 'prepost' for week selection.")
+
+stroke_metadata['prepost_numeric'] = pd.to_numeric(stroke_metadata['prepost'], errors='coerce')
+if stroke_metadata['prepost_numeric'].isna().all():
+    raise ValueError("Could not parse any numeric longitudinal weeks from 'prepost'.")
+
+def compute_stride_dmu(feature_stride, vae_model, healthy_reference):
+    with torch.no_grad():
+        if feature_stride.ndim != 2:
+            raise ValueError(f"Expected feature_stride shape (T, J), got {tuple(feature_stride.shape)}")
+
+        feature_stride_batched = feature_stride.unsqueeze(0).contiguous()  # (1, T, J)
+
+        _, _, mu_stride, _, _ = vae_model(feature_stride_batched, use_reparam=False)
+
+    mu_np = mu_stride[0].detach().cpu().numpy()
+    return float(uTraining.get_normalized_mahalanobis_distance(mu_np, healthy_reference))
+
+
+# Reference stride shape from any longitudinal sample (same T, J for all weeks)
+_ref_shape = (time_steps, len(all_angles))
+if healthy_mean_trajectory.shape != _ref_shape:
+    raise ValueError(
+        f"Healthy mean trajectory shape {tuple(healthy_mean_trajectory.shape)} does not match expected {_ref_shape}"
+    )
+
+candidate_joint_indices = list(range(len(all_angles)))
+max_rounds = len(candidate_joint_indices)
+top_kinematic_joints = 6
+
+# Week 5 is the first longitudinal time point in this protocol; repeat greedy DMU analysis for selected weeks.
+greedy_analysis_weeks = [5, 16]
+weekly_greedy_results = {}
+
+for target_week in greedy_analysis_weeks:
+    week_indices = stroke_metadata.index[stroke_metadata['prepost_numeric'] == target_week].tolist()
+    if len(week_indices) == 0:
+        print(f"Greedy joint analysis: no strides found for week {target_week}; skipping.")
+        continue
+
+    baseline_stride_idx = week_indices[0]
+    baseline_stride = torch.tensor(
+        stroke_features_np[baseline_stride_idx], dtype=torch.float32, device=device
+    )
+
+    if baseline_stride.shape != _ref_shape:
+        raise ValueError(f"Week {target_week}: unexpected baseline stride shape {tuple(baseline_stride.shape)}")
+
+    current_stride = baseline_stride.clone()
+    baseline_dmu = compute_stride_dmu(current_stride, model, healthy_mus_longitudinal)
+
+    print()
+    print("Greedy Joint Impact Analysis (Longitudinal OpenCap Stroke)")
+    print(f"Week (prepost): {target_week}")
+    print(f"Baseline stride index within longitudinal dataset: {baseline_stride_idx}")
+    print(f"Baseline DMU: {baseline_dmu:.4f}")
+
+    first_pass_history = []
+    for joint_idx in candidate_joint_indices:
+        candidate_stride = baseline_stride.clone()
+        candidate_stride[:, joint_idx] = healthy_mean_trajectory[:, joint_idx]
+        candidate_dmu = compute_stride_dmu(candidate_stride, model, healthy_mus_longitudinal)
+        first_pass_history.append({
+            "joint_idx": joint_idx,
+            "joint_name": all_angles[joint_idx],
+            "new_dmu": candidate_dmu,
+            "delta_dmu": baseline_dmu - candidate_dmu,
+        })
+    first_pass_history = sorted(first_pass_history, key=lambda x: x["new_dmu"])
+    first_pass_top = first_pass_history[:top_kinematic_joints]
+
+    selected_joint_indices = []
+    greedy_history = []
+
+    for round_idx in range(max_rounds):
+        best_joint_idx = None
+        best_dmu = None
+
+        for joint_idx in candidate_joint_indices:
+            if joint_idx in selected_joint_indices:
+                continue
+
+            candidate_stride = current_stride.clone()
+            candidate_stride[:, joint_idx] = healthy_mean_trajectory[:, joint_idx]
+            candidate_dmu = compute_stride_dmu(candidate_stride, model, healthy_mus_longitudinal)
+
+            if best_dmu is None or candidate_dmu < best_dmu:
+                best_dmu = candidate_dmu
+                best_joint_idx = joint_idx
+
+        if best_joint_idx is None:
+            break
+
+        previous_dmu = baseline_dmu if len(greedy_history) == 0 else greedy_history[-1]['new_dmu']
+        delta_dmu = previous_dmu - best_dmu
+
+        current_stride[:, best_joint_idx] = healthy_mean_trajectory[:, best_joint_idx]
+        selected_joint_indices.append(best_joint_idx)
+        greedy_history.append({
+            'round': round_idx + 1,
+            'joint_idx': best_joint_idx,
+            'joint_name': all_angles[best_joint_idx],
+            'previous_dmu': previous_dmu,
+            'new_dmu': best_dmu,
+            'delta_dmu': delta_dmu
+        })
+
+        print(
+            f"Round {round_idx + 1}: selected {all_angles[best_joint_idx]}, "
+            f"DMU {previous_dmu:.4f} -> {best_dmu:.4f} (delta {delta_dmu:+.4f})"
+        )
+
+    print()
+    print(f"Top impactful joints over greedy rounds (week {target_week}):")
+    for item in greedy_history:
+        print(
+            f"  {item['round']}. {item['joint_name']} | "
+            f"new DMU: {item['new_dmu']:.4f} | delta: {item['delta_dmu']:+.4f}"
+        )
+
+    if len(greedy_history) > 0:
+        print(f"Final DMU after {len(greedy_history)} rounds (week {target_week}): {greedy_history[-1]['new_dmu']:.4f}")
+
+    if len(first_pass_top) > 0:
+        print(f"Top {len(first_pass_top)} first-pass joints (no sequential replacement) for week {target_week}:")
+        for rank_idx, item in enumerate(first_pass_top, start=1):
+            print(
+                f"  {rank_idx}. {item['joint_name']} | "
+                f"new DMU: {item['new_dmu']:.4f} | delta: {item['delta_dmu']:+.4f}"
+            )
+
+    weekly_greedy_results[target_week] = {
+        "baseline_dmu": baseline_dmu,
+        "history": greedy_history,
+    }
+
+    # First-pass ranking plot: top joints from independent single-joint tests (no sequential replacement).
+    if len(first_pass_top) > 0:
+        x_pct = np.linspace(0, 100, time_steps)
+        baseline_np = baseline_stride.detach().cpu().numpy()
+        mean_np = healthy_mean_trajectory.detach().cpu().numpy()
+        std_np = healthy_std_trajectory.detach().cpu().numpy()
+
+        n_plots = len(first_pass_top)
+        ncols = 3
+        nrows = int(np.ceil(n_plots / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3 * nrows), squeeze=False)
+        axes_flat = axes.flatten()
+
+        for ax_idx, item in enumerate(first_pass_top):
+            ax = axes_flat[ax_idx]
+            j = item["joint_idx"]
+            joint_name = item["joint_name"]
+            y_mean = mean_np[:, j]
+            y_std = std_np[:, j]
+            y_lo = y_mean - y_std
+            y_hi = y_mean + y_std
+            y_stroke = baseline_np[:, j]
+
+            ax.fill_between(x_pct, y_lo, y_hi, color="C2", alpha=0.20, label="Normative ±1 SD")
+            ax.plot(x_pct, y_mean, color="C2", linewidth=2, label="Normative mean")
+            ax.plot(x_pct, y_stroke, color="C3", linewidth=2, label=f"Stroke (week {target_week} stride)")
+            ax.set_title(f"{ax_idx + 1}. {joint_name}\n(ΔDMU {item['delta_dmu']:+.3f})")
+            ax.set_xlabel("% gait cycle")
+            if joint_name in ("pelvis_tx", "pelvis_ty", "pelvis_tz"):
+                ax.set_ylabel("Translation (m)")
+            elif joint_name == "time":
+                ax.set_ylabel("Time (s)")
+            else:
+                ax.set_ylabel("Angle (deg)")
+            ax.legend(loc="best", fontsize=7)
+            sns.despine(ax=ax, trim=True)
+
+        for k in range(n_plots, len(axes_flat)):
+            axes_flat[k].set_visible(False)
+
+        fig.suptitle(
+            f"Normative vs stroke: week {target_week} baseline stride (top {top_kinematic_joints} first-pass joints)",
+            fontsize=12,
+            y=1.02,
+        )
+        plt.tight_layout()
+        plot_path = f"stroke_longitudinal_firstpass_week_{target_week:02d}_normative_vs_stride.svg"
+        plt.savefig(plot_path, format="svg", dpi=300, bbox_inches="tight")
+        plt.show()
+
+    # Normative mean ± std vs this week's baseline stride for the greedy joints (DMU importance order)
+    if len(greedy_history) > 0:
+        x_pct = np.linspace(0, 100, time_steps)
+        baseline_np = baseline_stride.detach().cpu().numpy()
+        mean_np = healthy_mean_trajectory.detach().cpu().numpy()
+        std_np = healthy_std_trajectory.detach().cpu().numpy()
+
+        kinematic_history = greedy_history[:top_kinematic_joints]
+        n_plots = len(kinematic_history)
+        ncols = 3
+        nrows = int(np.ceil(n_plots / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3 * nrows), squeeze=False)
+        axes_flat = axes.flatten()
+
+        for ax_idx, item in enumerate(kinematic_history):
+            ax = axes_flat[ax_idx]
+            j = item['joint_idx']
+            joint_name = item['joint_name']
+            y_mean = mean_np[:, j]
+            y_std = std_np[:, j]
+            y_lo = y_mean - y_std
+            y_hi = y_mean + y_std
+            y_stroke = baseline_np[:, j]
+
+            ax.fill_between(x_pct, y_lo, y_hi, color="C0", alpha=0.25, label="Normative ±1 SD")
+            ax.plot(x_pct, y_mean, color="C0", linewidth=2, label="Normative mean")
+            ax.plot(x_pct, y_stroke, color="C3", linewidth=2, label=f"Stroke (week {target_week} stride)")
+            ax.set_title(f"{item['round']}. {joint_name}\n(ΔDMU {item['delta_dmu']:+.3f})")
+            ax.set_xlabel("% gait cycle")
+            if joint_name in ("pelvis_tx", "pelvis_ty", "pelvis_tz"):
+                ax.set_ylabel("Translation (m)")
+            elif joint_name == "time":
+                ax.set_ylabel("Time (s)")
+            else:
+                ax.set_ylabel("Angle (deg)")
+            ax.legend(loc="best", fontsize=7)
+            sns.despine(ax=ax, trim=True)
+
+        for k in range(n_plots, len(axes_flat)):
+            axes_flat[k].set_visible(False)
+
+        fig.suptitle(
+            f"Normative vs stroke: week {target_week} baseline stride (top {top_kinematic_joints} greedy DMU joints)",
+            fontsize=12,
+            y=1.02,
+        )
+        plt.tight_layout()
+        plot_path = f"stroke_longitudinal_greedy_week_{target_week:02d}_normative_vs_stride.svg"
+        plt.savefig(plot_path, format="svg", dpi=300, bbox_inches="tight")
+        plt.show()
+
+# Weekly cumulative stacked joint-impact bars with a DMU=1.0 cutoff marker.
+if len(weekly_greedy_results) > 0:
+    ordered_weeks = [wk for wk in greedy_analysis_weeks if wk in weekly_greedy_results]
+    if len(ordered_weeks) > 0:
+        week_segments = {}
+        joint_labels_in_order = []
+        for wk in ordered_weeks:
+            baseline_dmu = weekly_greedy_results[wk]["baseline_dmu"]
+            history = weekly_greedy_results[wk]["history"]
+
+            cutoff_idx = None
+            for idx, item in enumerate(history):
+                if item["new_dmu"] < 1.0:
+                    cutoff_idx = idx
+                    break
+
+            if cutoff_idx is None:
+                included = history
+                remaining_contribution = 0.0
+            else:
+                included = history[:cutoff_idx + 1]
+                remaining_contribution = float(sum(max(0.0, item["delta_dmu"]) for item in history[cutoff_idx + 1:]))
+
+            segments = {}
+            for item in included:
+                joint_name = item["joint_name"]
+                contribution = max(0.0, float(item["delta_dmu"]))
+                segments[joint_name] = contribution
+                if joint_name not in joint_labels_in_order:
+                    joint_labels_in_order.append(joint_name)
+
+            if remaining_contribution > 0:
+                segments["remaining joints"] = remaining_contribution
+
+            total_contribution = float(sum(segments.values()))
+            unresolved_dmu = max(0.0, baseline_dmu - total_contribution)
+            segments["unresolved DMU"] = unresolved_dmu
+            week_segments[wk] = segments
+
+        palette = sns.color_palette("tab20", n_colors=max(1, len(joint_labels_in_order)))
+        joint_colors = {name: palette[idx] for idx, name in enumerate(joint_labels_in_order)}
+        joint_colors["remaining joints"] = (0.6, 0.6, 0.6)
+        joint_colors["unresolved DMU"] = (0.85, 0.85, 0.85)
+
+        fig, ax = plt.subplots(figsize=(12, 6))
+        x = np.arange(len(ordered_weeks))
+        bottoms = np.zeros(len(ordered_weeks), dtype=float)
+
+        stacked_keys = ["unresolved DMU", "remaining joints"] + list(reversed(joint_labels_in_order))
+        for key in stacked_keys:
+            heights = np.array([week_segments[wk].get(key, 0.0) for wk in ordered_weeks], dtype=float)
+            if np.allclose(heights, 0.0):
+                continue
+            ax.bar(
+                x,
+                heights,
+                bottom=bottoms,
+                color=joint_colors[key],
+                edgecolor="white",
+                linewidth=0.8,
+                label=key,
+            )
+            bottoms = bottoms + heights
+
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"Week {wk}" for wk in ordered_weeks])
+        ax.set_ylabel("DMU")
+        ax.set_title("Weekly cumulative DMU impact by greedy-selected joints")
+        ax.axhline(1.0, color="black", linestyle="--", linewidth=1.2, label="DMU=1.0")
+        ax.legend(loc="upper right", fontsize=8)
+        sns.despine(ax=ax, trim=True)
+        plt.tight_layout()
+        plt.savefig("stroke_longitudinal_greedy_cumulative_weekly.svg", format="svg", dpi=300, bbox_inches="tight")
+        plt.show()
+
 # %% age sanity check for DMU
 # get all the mus for the health val loader no opencap
 all_healthy_mus = uTraining.get_mu_values(
