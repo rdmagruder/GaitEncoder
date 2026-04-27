@@ -10,7 +10,7 @@ import numpy as np
 import utilsParkinsonsDisease as uPD
 from ASB_plotting import plot_combined_figure, plot_combined_figure_whole_body, plot_combined_figure_raw_UPDRS, plot_separate_figures_raw_UPDRS
 import utilsNeuroMuscular as uNM
-from utils import save_random_stride
+from utils import save_random_stride, numpy_to_storage
 import utilsGDI as uGDI
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -1753,7 +1753,6 @@ for target_week in greedy_analysis_weeks:
             ax.plot(x_pct, y_mean, color="C2", linewidth=2, label="Normative mean")
             ax.plot(x_pct, y_stroke, color="C3", linewidth=2, label=f"Stroke (week {target_week} stride)")
             ax.set_title(f"{ax_idx + 1}. {joint_name}\n(ΔDMU {item['delta_dmu']:+.3f})")
-            ax.set_xlabel("% gait cycle")
             if joint_name in ("pelvis_tx", "pelvis_ty", "pelvis_tz"):
                 ax.set_ylabel("Translation (m)")
             elif joint_name == "time":
@@ -1979,4 +1978,33 @@ stroke_mu = save_random_stride(
 )
 print("Saved:", savepath_stride)
 print("Saved:", savepath_recon)
+
+# %% export average and week-16 overlay-ready kinematics to .mot
+overlay_dir = "stroke_opencap_visualization"
+os.makedirs(overlay_dir, exist_ok=True)
+
+# 1) Normative average kinematic curves across healthy training strides.
+normative_mean_np = healthy_mean_trajectory.detach().cpu().numpy()
+mot_joint_labels = [j.replace('_ips', '_r').replace('_contra', '_l') for j in all_angles]
+normative_avg_mot_path = os.path.join(overlay_dir, "normative_average_kinematics.mot")
+numpy_to_storage(mot_joint_labels, normative_mean_np, normative_avg_mot_path, datatype='IK')
+print("Saved:", normative_avg_mot_path)
+
+# 2) Week 16 stride with only time + pelvis translations replaced by normative averages.
+week16_indices = stroke_metadata.index[stroke_metadata['prepost_numeric'] == 16].tolist()
+if len(week16_indices) == 0:
+    print("Week 16 overlay export skipped: no week 16 strides found.")
+else:
+    week16_stride_idx = week16_indices[0]
+    week16_stride = stroke_features_np[week16_stride_idx].copy()
+
+    replacement_joints = ["time", "pelvis_ty", "pelvis_tx", "pelvis_tz"]
+    replacement_joint_indices = [all_angles.index(joint_name) for joint_name in replacement_joints]
+    for joint_idx in replacement_joint_indices:
+        week16_stride[:, joint_idx] = normative_mean_np[:, joint_idx]
+
+    week16_overlay_mot_path = os.path.join(overlay_dir, "stroke_week16_time_pelvis_from_normative.mot")
+    numpy_to_storage(mot_joint_labels, week16_stride, week16_overlay_mot_path, datatype='IK')
+    print("Saved:", week16_overlay_mot_path)
+    print(f"Week 16 source stride index: {week16_stride_idx}")
 
