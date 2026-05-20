@@ -25,6 +25,7 @@ from utilsUniversalDatasets import (
     compute_normalization_with_subtalar_override,
     custom_collate_fn,
     load_dataset,
+    makeDataset_filtered_KOA,
     makeDataset_noWeighting,
     makeDataset_no_split,
 )
@@ -81,6 +82,24 @@ control_classifier_datasets = [
 stroke_classifier_dataset = os.path.join(DATA_ROOT, "Criekinge_stroke")
 pd_classifier_dataset = os.path.join(DATA_ROOT, "Boari_PD")
 OpenCap_stroke_dataset = os.path.join(DATA_ROOT, "OpenCap_Stroke")
+HOA_dataset = os.path.join(DATA_ROOT, "Bertaux_HOA")
+KOA_datasets = [os.path.join(DATA_ROOT, "GaitRetraining_KOA")]
+KOA_trc_path = r"C:\Users\MoBL2\DATA\OA_GaitRetraining"
+DM_dataset = os.path.join(DATA_ROOT, "OpenCap_DM")
+FSHD_dataset = os.path.join(DATA_ROOT, "OpenCap_FSHD")
+pd_dataset = os.path.join(DATA_ROOT, "Boari_PD")
+
+# KDE pathology colors (reference cohort = black, all unimpaired = green; CP omitted)
+DMU_KDE_COLORS = {
+    "DMU reference cohort": "#000000",
+    "Unimpaired": "#1fa760",
+    "HOA": "#a08c37",
+    "KOA": "#464bbd",
+    "Stroke": "#e3427e",
+    "DM": "#f6921e",
+    "FSHD": "#9b59b6",
+    "PD": "#2297d3",
+}
 
 all_datasets = [
     os.path.join(DATA_ROOT, "Bertaux_healthy"),
@@ -217,6 +236,130 @@ def causal_moving_average(data, window_size):
     return out
 
 
+def compute_stride_dmu_dataframe(mu_array, healthy_mus, condition_name):
+    distances = [
+        uTraining.get_normalized_mahalanobis_distance(mu, healthy_mus)
+        for mu in mu_array
+    ]
+    return pd.DataFrame({"distance": distances, "Condition": condition_name})
+
+
+def healthy_loo_thresholds(healthy_mus):
+    """P75/P95 from leave-one-out DMU on the reference cloud (test.py)."""
+    distances = []
+    for i in range(len(healthy_mus)):
+        others = np.delete(healthy_mus, i, axis=0)
+        distances.append(
+            uTraining.get_normalized_mahalanobis_distance(healthy_mus[i], others)
+        )
+    distances = np.asarray(distances, dtype=float)
+    return float(np.percentile(distances, 75)), float(np.percentile(distances, 95))
+
+
+def plot_dmu_distribution_kde(
+    model,
+    train_loader_healthy_noWeighting,
+    healthy_mus,
+    device,
+    out_dir,
+    batch_size=64,
+):
+    """
+    DMU KDE: black = strides in DMU reference (18-65y, gs>=1.2), green = all unimpaired
+    healthy strides (same age band, no gait-speed filter), plus pathologies incl. FSHD.
+    """
+    out_dir = Path(out_dir)
+    print("\n=== DMU distribution figure ===")
+
+    # Black: reference cohort strides scored against the reference cloud
+    ref_distances = [
+        uTraining.get_normalized_mahalanobis_distance(mu, healthy_mus)
+        for mu in healthy_mus
+    ]
+    dfs = [
+        pd.DataFrame(
+            {"distance": ref_distances, "Condition": "DMU reference cohort"}
+        ),
+    ]
+    print(f"  DMU reference cohort (black): {len(ref_distances)} strides")
+
+    # Green: all unimpaired (healthy tag, 18-65y, no gait-speed filter)
+    unimpaired_mus = uTraining.healthy_mu_values(
+        model,
+        train_loader_healthy_noWeighting,
+        device,
+        filter_by_gait_speed=False,
+    )
+    dfs.append(
+        compute_stride_dmu_dataframe(unimpaired_mus, healthy_mus, "Unimpaired")
+    )
+    print(f"  Unimpaired (green): {len(unimpaired_mus)} strides")
+
+    threshold_p75, threshold_p95 = healthy_loo_thresholds(healthy_mus)
+    print(f"  Healthy LOO DMU P75: {threshold_p75:.2f}, P95: {threshold_p95:.2f}")
+
+    pathology_specs = [
+        ("PD", pd_dataset, None),
+        ("HOA", HOA_dataset, None),
+        ("Stroke", stroke_classifier_dataset, "Stroke"),
+        ("DM", DM_dataset, r"['DM']"),
+        ("FSHD", FSHD_dataset, r"['FSHD']"),
+    ]
+
+    for label, dataset_path, tag_filter in pathology_specs:
+        loader = makeDataset_no_split(dataset_path, analysis_angles, batch_size=batch_size)
+        if tag_filter is None:
+            mus = uTraining.get_mu_values(model, loader, device)
+        else:
+            mus = uTraining.get_mu_values(model, loader, device, tag_filter)
+        if len(mus) == 0:
+            print(f"  Warning: no strides for {label}; skipping.")
+            continue
+        dfs.append(compute_stride_dmu_dataframe(mus, healthy_mus, label))
+        print(f"  {label}: {len(mus)} strides")
+
+    loader_koa, _ = makeDataset_filtered_KOA(
+        KOA_datasets, analysis_angles, KOA_trc_path, batch_size=batch_size
+    )
+    koa_mus = uTraining.get_mu_values(model, loader_koa, device)
+    if len(koa_mus) > 0:
+        dfs.append(compute_stride_dmu_dataframe(koa_mus, healthy_mus, "KOA"))
+        print(f"  KOA: {len(koa_mus)} strides")
+
+    all_distances_df = pd.concat(dfs, ignore_index=True)
+    palette = {
+        cond: DMU_KDE_COLORS.get(cond, "#333333")
+        for cond in all_distances_df["Condition"].unique()
+    }
+
+    fig, ax = plt.subplots(figsize=(7.2, 4))
+    sns.kdeplot(
+        data=all_distances_df,
+        x="distance",
+        hue="Condition",
+        common_norm=False,
+        linewidth=2,
+        palette=palette,
+        alpha=1,
+        ax=ax,
+    )
+    ax.axvspan(
+        threshold_p75,
+        threshold_p95,
+        color="gray",
+        alpha=0.4,
+        label="Potentially Impaired",
+    )
+    ax.set_xlabel("Distance from Mean Unimpaired (DMU)")
+    ax.set_ylabel("Probability Density")
+    ax.set_title("DMU distributions by condition (final model)")
+    sns.despine(trim=True)
+    fig.tight_layout()
+    fig.savefig(out_dir / "DMU_KDE_plot.svg", format="svg", dpi=300)
+    plt.close(fig)
+    print(f"Saved {out_dir / 'DMU_KDE_plot.svg'}")
+
+
 def compute_dmu_by_prepost_week(model, loader, healthy_mus, device):
     """Stride-level DMU aggregated by numeric prepost (week)."""
     model.eval()
@@ -329,8 +472,17 @@ def plot_opencap_stroke_trajectory(
         plt.close(fig2)
 
 
-def run_three_way_classifier_cv(subject_dicts, label_map, class_names, out_dir):
+def run_three_way_classifier_cv(
+    subject_dicts,
+    label_map,
+    class_names,
+    out_dir,
+    preds_filename="condition_classifier_predictions.csv",
+    figure_filename="condition_classifier_cv.svg",
+    plot_title="5-Fold CV (3-class)",
+):
     """5-fold stratified SVM on patient-averaged mu (no VAE finetuning)."""
+    out_dir = Path(out_dir)
     X, y, pids = [], [], []
     for label_str, subj_dict in subject_dicts:
         for pid, sample in subj_dict.items():
@@ -358,11 +510,12 @@ def run_three_way_classifier_cv(subject_dicts, label_map, class_names, out_dir):
             )
 
     bal_acc = balanced_accuracy_score(all_y_true, all_y_pred)
-    print(f"\n3-way classifier balanced accuracy: {bal_acc:.4f}")
+    print(f"\n{plot_title}")
+    print(f"Balanced accuracy: {bal_acc:.4f}")
     print(classification_report(all_y_true, all_y_pred, target_names=class_names))
 
     df_preds = pd.DataFrame(all_rows).sort_values(["fold", "pid"]).reset_index(drop=True)
-    df_preds.to_csv(out_dir / "condition_classifier_predictions.csv", index=False)
+    df_preds.to_csv(out_dir / preds_filename, index=False)
 
     cm = confusion_matrix(all_y_true, all_y_pred)
     fig, ax = plt.subplots(figsize=(6, 5))
@@ -377,9 +530,9 @@ def run_three_way_classifier_cv(subject_dicts, label_map, class_names, out_dir):
     )
     ax.set_xlabel("Predicted")
     ax.set_ylabel("True")
-    ax.set_title(f"5-Fold CV: Control / Stroke / Parkinsons (OFF)\nBal. acc = {bal_acc:.3f}")
+    ax.set_title(f"{plot_title}\nBal. acc = {bal_acc:.3f}")
     fig.tight_layout()
-    fig.savefig(out_dir / "condition_classifier_cv.svg", format="svg", dpi=300)
+    fig.savefig(out_dir / figure_filename, format="svg", dpi=300)
     plt.close(fig)
 
     return bal_acc, df_preds
@@ -477,6 +630,15 @@ def main():
     print(f"Healthy reference strides (18-65y, gs>=1.2): {healthy_mus.shape[0]}")
     save_healthy_dmu_reference(healthy_mus, OUT_DIR)
 
+    plot_dmu_distribution_kde(
+        model,
+        train_loader_healthy_noWeighting,
+        healthy_mus,
+        device,
+        OUT_DIR,
+        batch_size=batch_size,
+    )
+
     # --- OpenCap stroke longitudinal DMU ---
     print("\n=== OpenCap stroke DMU trajectory ===")
     loader_OpenCap_stroke = makeDataset_no_split(
@@ -490,8 +652,8 @@ def main():
         OUT_DIR,
     )
 
-    # --- 5-fold 3-way classifier (patient-averaged mu) ---
-    print("\n=== 3-way condition classifier (5-fold CV) ===")
+    # --- 5-fold 3-way classifier: Control / Stroke / Parkinsons (OFF) ---
+    print("\n=== 3-way classifier: Control / Stroke / Parkinsons OFF ===")
     control_dict = {}
     for path in control_classifier_datasets:
         loader_ctrl = makeDataset_no_split(path, analysis_angles, batch_size=batch_size)
@@ -528,7 +690,57 @@ def main():
     label_map = {"Control": 0, "Stroke": 1, "Parkinsons": 2}
     class_names = ["Control", "Stroke", "Parkinsons"]
 
-    run_three_way_classifier_cv(subject_dicts, label_map, class_names, OUT_DIR)
+    run_three_way_classifier_cv(
+        subject_dicts,
+        label_map,
+        class_names,
+        OUT_DIR,
+        preds_filename="condition_classifier_predictions.csv",
+        figure_filename="condition_classifier_cv.svg",
+        plot_title="5-Fold CV: Control / Stroke / Parkinsons (OFF)",
+    )
+
+    # --- 5-fold 3-way classifier: OpenCap Healthy / DM / FSHD ---
+    print("\n=== 3-way classifier: OpenCap Healthy / Myotonic Dystrophy / FSHD ===")
+    loader_opencap_healthy = makeDataset_no_split(
+        OpenCap_healthy_datasets[0], analysis_angles, batch_size=batch_size
+    )
+    opencap_healthy_dict = build_patient_avg_mu_dict(
+        model, loader_opencap_healthy, device, tag_substring="healthy"
+    )
+
+    loader_dm = makeDataset_no_split(DM_dataset, analysis_angles, batch_size=batch_size)
+    dm_dict = build_patient_avg_mu_dict(
+        model, loader_dm, device, tag_substring="DM"
+    )
+
+    loader_fshd = makeDataset_no_split(FSHD_dataset, analysis_angles, batch_size=batch_size)
+    fshd_dict = build_patient_avg_mu_dict(
+        model, loader_fshd, device, tag_substring="FSHD"
+    )
+
+    print(
+        f"Classifier cohort sizes: opencap_healthy={len(opencap_healthy_dict)}, "
+        f"dm={len(dm_dict)}, fshd={len(fshd_dict)}"
+    )
+
+    nm_subject_dicts = [
+        ("OpenCap Healthy", opencap_healthy_dict),
+        ("Myotonic Dystrophy", dm_dict),
+        ("FSHD", fshd_dict),
+    ]
+    nm_label_map = {"OpenCap Healthy": 0, "Myotonic Dystrophy": 1, "FSHD": 2}
+    nm_class_names = ["OpenCap Healthy", "Myotonic Dystrophy", "FSHD"]
+
+    run_three_way_classifier_cv(
+        nm_subject_dicts,
+        nm_label_map,
+        nm_class_names,
+        OUT_DIR,
+        preds_filename="nm_classifier_predictions.csv",
+        figure_filename="nm_classifier_cv.svg",
+        plot_title="5-Fold CV: OpenCap Healthy / Myotonic Dystrophy / FSHD",
+    )
 
     print(f"\nDone. Artifacts saved under {OUT_DIR.resolve()}")
 
