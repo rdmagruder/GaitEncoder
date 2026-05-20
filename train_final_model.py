@@ -134,7 +134,8 @@ weight_decay = 1e-6
 
 VAE_SAVE_PATH = OUT_DIR / "vae_final.pth"
 
-# OpenCap stroke longitudinal week mapping (from test.py)
+# OpenCap stroke longitudinal week mapping.
+# Note: Each week is considered a different subject for training epochs due to large kinematics variance during acute recovery.
 ORDERING = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4]
 ACTUAL_WEEKS = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20]
 
