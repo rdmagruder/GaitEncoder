@@ -8,7 +8,7 @@ import numpy as np
 import utilsParkinsonsDisease as uPD
 from ASB_plotting import plot_combined_figure, plot_combined_figure_whole_body, plot_combined_figure_raw_UPDRS, plot_separate_figures_raw_UPDRS
 import utilsNeuroMuscular as uNM
-from utils import save_random_stride
+from utilsIO import save_random_stride
 import random
 import os
 

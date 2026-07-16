@@ -1,4 +1,7 @@
 # %% Imports
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
+
 from utilsTraining import agematched_mu_values
 from utilsUniversalDatasets import makeDataset, makeDataset_no_split, compute_normalization_with_subtalar_override, \
     makeDataset_noWeighting, makeDataset_filtered_KOA
@@ -10,7 +13,7 @@ import numpy as np
 import utilsParkinsonsDisease as uPD
 from ASB_plotting import plot_combined_figure, plot_combined_figure_whole_body, plot_combined_figure_raw_UPDRS, plot_separate_figures_raw_UPDRS
 import utilsNeuroMuscular as uNM
-from utils import save_random_stride, numpy_to_storage
+from utilsIO import save_random_stride, numpy_to_storage
 import utilsGDI as uGDI
 import matplotlib.pyplot as plt
 import seaborn as sns

@@ -12,6 +12,9 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401  (registers 3d projection)
 import umap.umap_ as umap
 
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
+
 import utilsModels as uModels
 from utilsUniversalDatasets import makeDataset_no_split
 from train_final_model import (

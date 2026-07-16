@@ -18,6 +18,9 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.svm import SVC
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
+
 import utilsModels as uModels
 import utilsTraining as uTraining
 from utilsUniversalDatasets import (
