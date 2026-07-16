@@ -17,6 +17,7 @@ import copy
 from utilsUniversalDatasets import makeSubsetLoaders, load_dataset, makeDataset_no_split_multiple
 import os
 import random
+import json
 from matplotlib.ticker import MaxNLocator
 
 def get_NM_mu_values(vae, NM_loader, healthy_loader, device, add_meta=None):
@@ -1218,6 +1219,212 @@ def run_finetune_and_svm_on_mu_withDMU(subject_dicts, label_map, class_names,
         acc = report['accuracy'] if report else np.nan
         f1_weighted = report['weighted avg']['f1-score'] if report else np.nan
         return acc, f1_weighted, healthy_distance_avg, DM_distance_avg
+
+
+def run_loso_finetune_and_svm_on_mu_withDMU(subject_dicts, label_map, class_names,
+                                            dataset_paths, joint_names,
+                                            vae, classifier, device,
+                                            numJoints, time_steps, num_epochs,
+                                            scale_cache, save_base_path, batch_size,
+                                            val_loader_OpenCap, loso_root_dir,
+                                            feature_key='mu', delta=1,
+                                            use_class_loss=False,
+                                            return_balanced_acc=True,
+                                            class_mapping=None,
+                                            seed=42):
+    """
+    LOSO version of fine-tune + SVM + DMU for binary analyses.
+    For each held-out subject in subject_dicts, train on all available IDs except held-out,
+    fine-tune the model, evaluate SVM on held-out, and compute DMU against TRAIN healthy OpenCap.
+    """
+
+    def get_all_patient_ids(dataset_paths_local, joint_names_local):
+        all_ids = set()
+        for dataset_path in dataset_paths_local:
+            patient_data = load_dataset(dataset_path, joint_names_local)
+            all_ids.update(patient_data.keys())
+        return sorted(list(all_ids))
+
+    def build_subject_dicts_for_classes(healthy_dict, fshd_dict, dm_dict):
+        if 'Healthy' in class_names and 'FSHD' in class_names and 'DM' in class_names:
+            return [('Healthy', healthy_dict), ('FSHD', fshd_dict), ('DM', dm_dict)]
+        if 'Healthy' in class_names and 'DM' in class_names:
+            return [('Healthy', healthy_dict), ('DM', dm_dict)]
+        if 'Healthy' in class_names and 'FSHD' in class_names:
+            return [('Healthy', healthy_dict), ('FSHD', fshd_dict)]
+        return [('FSHD', fshd_dict), ('DM', dm_dict)]
+
+    def pid_set(subject_dicts_local):
+        return set(
+            pid
+            for _, subj_dict in subject_dicts_local
+            for pid in subj_dict.keys()
+        )
+
+    os.makedirs(loso_root_dir, exist_ok=True)
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    X_all, y_all, ids_all = [], [], []
+    for label_str, subj_dict in subject_dicts:
+        for pid, sample in subj_dict.items():
+            X_all.append(sample[feature_key])
+            y_all.append(label_map[label_str])
+            ids_all.append(pid)
+    X_all = np.array(X_all)
+    y_all = np.array(y_all)
+    ids_all = np.array(ids_all)
+
+    held_out_ids = sorted(np.unique(ids_all).tolist())
+    all_available_ids = set(get_all_patient_ids(dataset_paths, joint_names))
+    all_y_true, all_y_pred = [], []
+    muFT_rows = []
+
+    healthy_distance_avg = {}
+    NM_distance_avg = {}
+
+    for fold_idx, held_out_id in enumerate(held_out_ids, start=1):
+        print(f"\n=== LOSO {fold_idx}/{len(held_out_ids)} | held-out: {held_out_id} ===")
+
+        val_ids = [held_out_id]
+        if held_out_id not in all_available_ids:
+            raise RuntimeError(f"Held-out ID {held_out_id} not found in dataset_paths.")
+
+        train_ids = sorted([pid for pid in all_available_ids if pid != held_out_id])
+        train_id_set = set(train_ids)
+        val_id_set = {held_out_id}
+        if not train_ids:
+            raise ValueError(f"No training IDs available for held-out {held_out_id}.")
+
+        vae_copy = copy.deepcopy(vae)
+        classifier_copy = copy.deepcopy(classifier)
+
+        train_loader, val_loader, train_eval_loader, val_eval_loader = makeSubsetLoaders(
+            dataset_paths, joint_names, train_ids, val_ids, batch_size
+        )
+
+        held_out_dir = os.path.join(loso_root_dir, str(held_out_id))
+        os.makedirs(held_out_dir, exist_ok=True)
+        save_path = os.path.join(held_out_dir, "vae_loso.pth")
+
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
+        if not os.path.exists(save_path):
+            print(f"Training LOSO model for held-out {held_out_id}")
+            uTraining.fine_tune_vae_save_best(
+                vae_copy, classifier_copy, train_loader, val_loader,
+                device, numJoints, time_steps, num_epochs,
+                scale_cache, save_path, delta,
+                use_class_loss=use_class_loss,
+                class_mapping=class_mapping
+            )
+        vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
+        vae_copy.eval()
+
+        healthy_mu_FT_tr, FSHD_mu_FT_tr, DM_mu_FT_tr = get_NM_mu_values(
+            vae_copy, train_eval_loader, None, device, add_meta=None
+        )
+        healthy_mu_FT_val, FSHD_mu_FT_val, DM_mu_FT_val = get_NM_mu_values(
+            vae_copy, val_eval_loader, None, device, add_meta=None
+        )
+
+        subject_dicts_FT_train = build_subject_dicts_for_classes(healthy_mu_FT_tr, FSHD_mu_FT_tr, DM_mu_FT_tr)
+        subject_dicts_FT_val = build_subject_dicts_for_classes(healthy_mu_FT_val, FSHD_mu_FT_val, DM_mu_FT_val)
+
+        train_pid_set = pid_set(subject_dicts_FT_train)
+        val_pid_set = pid_set(subject_dicts_FT_val)
+        bad_val = val_pid_set - val_id_set
+        if bad_val:
+            raise RuntimeError(f"SVM val PID leakage for {held_out_id}: {list(bad_val)[:5]}")
+        bad_train = train_pid_set - train_id_set
+        if bad_train:
+            raise RuntimeError(f"SVM train PID mismatch for {held_out_id}: {list(bad_train)[:5]}")
+        overlap = train_pid_set & val_pid_set
+        if overlap:
+            raise RuntimeError(f"Train/val PID overlap for {held_out_id}: {list(overlap)[:5]}")
+
+        X_train, y_train = [], []
+        for label_str, subj_dict in subject_dicts_FT_train:
+            for sample in subj_dict.values():
+                X_train.append(sample[feature_key])
+                y_train.append(label_map[label_str])
+        X_train = np.array(X_train)
+        y_train = np.array(y_train)
+
+        X_val, y_val, val_pid_list = [], [], []
+        for label_str, subj_dict in subject_dicts_FT_val:
+            for pid, sample in subj_dict.items():
+                X_val.append(sample[feature_key])
+                y_val.append(label_map[label_str])
+                val_pid_list.append(pid)
+        X_val = np.array(X_val)
+        y_val = np.array(y_val)
+
+        fold_rows = []
+        if len(np.unique(y_train)) >= 2 and len(y_val) > 0:
+            clf = SVC(kernel='rbf', C=1, gamma='scale', class_weight='balanced')
+            clf.fit(X_train, y_train)
+            y_pred = clf.predict(X_val)
+            all_y_true.extend(y_val.tolist())
+            all_y_pred.extend(y_pred.tolist())
+            for pid, yt, yp in zip(val_pid_list, y_val.tolist(), y_pred.tolist()):
+                row = {"pid": pid, "fold": fold_idx, "y_true": int(yt), "y_pred": int(yp)}
+                fold_rows.append(row)
+                muFT_rows.append(row)
+        else:
+            print(f"Warning: class imbalance for held-out {held_out_id}; skipping SVM row.")
+
+        train_healthy_dict = healthy_mu_FT_tr
+        if len(train_healthy_dict) == 0:
+            raise RuntimeError(f"No healthy TRAIN subjects for held-out {held_out_id}; cannot compute DMU.")
+
+        healthy_mus_train = np.array([sample[feature_key] for sample in train_healthy_dict.values()])
+
+        held_out_metrics = {"held_out_id": held_out_id, "dmu_records": [], "svm_rows": fold_rows}
+
+        for pid, sample in healthy_mu_FT_val.items():
+            mu_vec = sample[feature_key]
+            dist = uTraining.get_normalized_mahalanobis_distance(mu_vec, healthy_mus_train)
+            gs = sample.get("avg_gait_speed", None)
+            healthy_distance_avg[pid] = {"distance": float(dist), "avg_gait_speed": gs}
+            held_out_metrics["dmu_records"].append({
+                "pid": pid, "group": "Healthy", "distance": float(dist), "avg_gait_speed": gs
+            })
+
+        target_tag = "DM" if "DM" in class_names else "FSHD"
+        target_val_dict = DM_mu_FT_val if "DM" in class_names else FSHD_mu_FT_val
+        for pid, sample in target_val_dict.items():
+            mu_vec = sample[feature_key]
+            dist = uTraining.get_normalized_mahalanobis_distance(mu_vec, healthy_mus_train)
+            gs = sample.get("avg_gait_speed", None)
+            NM_distance_avg[pid] = {"distance": float(dist), "avg_gait_speed": gs}
+            held_out_metrics["dmu_records"].append({
+                "pid": pid, "group": target_tag, "distance": float(dist), "avg_gait_speed": gs
+            })
+
+        if fold_rows:
+            pd.DataFrame(fold_rows).to_csv(os.path.join(held_out_dir, "svm_predictions.csv"), index=False)
+        pd.DataFrame(held_out_metrics["dmu_records"]).to_csv(
+            os.path.join(held_out_dir, "dmu_records.csv"), index=False
+        )
+        with open(os.path.join(held_out_dir, "held_out_summary.json"), "w", encoding="utf-8") as f:
+            json.dump(held_out_metrics, f, indent=2)
+
+    df_muFT = pd.DataFrame(muFT_rows).sort_values(["fold", "pid"]).reset_index(drop=True) if muFT_rows else pd.DataFrame()
+    if return_balanced_acc:
+        score = balanced_accuracy_score(all_y_true, all_y_pred) if len(all_y_true) else np.nan
+        return score, df_muFT, healthy_distance_avg, NM_distance_avg
+
+    report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True) if len(all_y_true) else None
+    acc = report['accuracy'] if report else np.nan
+    f1_weighted = report['weighted avg']['f1-score'] if report else np.nan
+    return acc, f1_weighted, healthy_distance_avg, NM_distance_avg
 
 def finetune_final_model_all_data(
     dataset_paths, joint_names,

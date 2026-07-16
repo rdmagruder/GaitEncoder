@@ -856,7 +856,7 @@ acc_mu, df_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_ma
 acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
                                                     dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
                                                     classifier=classifier_DM, device=device, numJoints=numJoints,
-                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_DM",
+                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="models/neuromuscular/NM_finetune_Healthy_DM",
                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
@@ -957,7 +957,7 @@ plt.savefig("Healthy_DM_SVM_Classification.svg", format="svg", bbox_inches="tigh
 plt.show()
 
 # %% training on all data for healthy vs DM
-final_save_path = "NM_finetune_Healthy_DM_FINAL.pth"
+final_save_path = "models/neuromuscular/NM_finetune_Healthy_DM_FINAL.pth"
 
 vae_final_DM = uNM.finetune_final_model_all_data(
     dataset_paths=[DM_dataset, OpenCap_healthy_datasets[0]],
@@ -1031,7 +1031,7 @@ acc_mu, df_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_ma
 acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
                                                     dataset_paths=[FSHD_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
                                                     classifier=classifier_FSHD, device=device, numJoints=numJoints,
-                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_FSHD",
+                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="models/neuromuscular/NM_finetune_Healthy_FSHD",
                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
@@ -1131,7 +1131,7 @@ plt.savefig("Healthy_FSHD_SVM_Classification.svg", format="svg", bbox_inches="ti
 plt.show()
 
 # %% training on all data for healthy vs FSHD
-final_save_path = "NM_finetune_Healthy_FSHD_FINAL.pth"
+final_save_path = "models/neuromuscular/NM_finetune_Healthy_FSHD_FINAL.pth"
 
 vae_final_FSHD = uNM.finetune_final_model_all_data(
     dataset_paths=[FSHD_dataset, OpenCap_healthy_datasets[0]],
@@ -1206,7 +1206,7 @@ acc_mu, df_mu = uNM.run_feature_svm_cv(subject_dicts, feature_key="mu", label_ma
 acc_muFT, df_muFT = uNM.run_finetune_and_svm_on_mu(subject_dicts, label_map=label_map, class_names=class_names,
                                                     dataset_paths=[FSHD_dataset, DM_dataset, OpenCap_healthy_datasets[0]], joint_names=all_angles, vae=model,
                                                     classifier=classifier_FSHD_DM, device=device, numJoints=numJoints,
-                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="NM_finetune_Healthy_FSHD_DM",
+                                                    num_epochs=64, scale_cache=scale_cache, save_base_path="models/neuromuscular/NM_finetune_Healthy_FSHD_DM",
                                                     batch_size= batch_size, val_loader_OpenCap=val_loader_OpenCap,
                                                     feature_key="mu", delta=8, time_steps=time_steps,
                                                     use_class_loss=False, class_mapping=class_mapping) # use_class_loss=True to select best model based on classification loss
@@ -1306,7 +1306,7 @@ plt.savefig("Healthy_NM_SVM_Classification.svg", format="svg", bbox_inches="tigh
 plt.show()
 
 # %% training on all data for healthy vs fshd vs DM`
-final_save_path = "NM_finetune_Healthy_FSHD_DM_FINAL.pth"
+final_save_path = "models/neuromuscular/NM_finetune_Healthy_FSHD_DM_FINAL.pth"
 vae_final_FSHD_DM = uNM.finetune_final_model_all_data(
     dataset_paths=[FSHD_dataset, DM_dataset, OpenCap_healthy_datasets[0]],
     joint_names=all_angles,

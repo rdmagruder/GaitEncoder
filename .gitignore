@@ -6,3 +6,6 @@
 # files xml
 *.xml
 /.idea
+# python caches
+__pycache__/
+*.pyc
