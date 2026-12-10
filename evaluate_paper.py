@@ -739,6 +739,7 @@ def run_evaluation(sections, n_boot, train_ablations):
         makeDataset,
         makeDataset_noWeighting,
         makeDataset_no_split,
+        makeDataset_no_split_multiple,
     )
 
     plt.show = lambda *args, **kwargs: None
@@ -773,6 +774,9 @@ def run_evaluation(sections, n_boot, train_ablations):
         "nm": os.path.join(data_root, "OpenCap_NM"),
         "fshd": os.path.join(data_root, "OpenCap_FSHD"),
         "pd": os.path.join(data_root, "Boari_PD"),
+        "nmd_ctl": os.path.join(data_root, "OpenCap_NMD_CTL"),
+        "nmd_dm": os.path.join(data_root, "OpenCap_NMD_DM"),
+        "nmd_fshd": os.path.join(data_root, "OpenCap_NMD_FSHD"),
     }
     missing = [p for p in paths.values() if not os.path.isdir(p)]
     if missing:
@@ -841,6 +845,12 @@ def run_evaluation(sections, n_boot, train_ablations):
     loader_dm = makeDataset_no_split(paths["dm"], all_angles)
     loader_fshd = makeDataset_no_split(paths["fshd"], all_angles)
     loader_pd = makeDataset_no_split(paths["pd"], all_angles)
+    # New holdouts stay out of foundation training and out of the original
+    # reconstruction loaders. They are appended only in the neuromuscular tests.
+    loader_nmd_ctl = makeDataset_no_split(paths["nmd_ctl"], all_angles)
+    loader_nmd_disease = makeDataset_no_split_multiple(
+        [paths["nmd_dm"], paths["nmd_fshd"]], all_angles
+    )
 
     say("Computing the unimpaired normalization used by the paper model...")
     mean, std = compute_normalization_with_subtalar_override(train_healthy, train_opencap, all_angles)
@@ -1134,6 +1144,29 @@ def run_evaluation(sections, n_boot, train_ablations):
         say("Two-sided Student t-tests. McNemar tests use a continuity correction.")
         say("FDR is Benjamini-Hochberg across the GaitEncoder and SVD tests only.")
 
+        def merge_subject_dicts(*parts):
+            merged = {}
+            seen = set()
+            for part in parts:
+                for pid, value in part.items():
+                    token = str(pid)
+                    if token in seen:
+                        raise RuntimeError(f"Duplicate neuromuscular patient {token}")
+                    seen.add(token)
+                    merged[pid] = value
+            return merged
+
+        def subjects_with_finite_feature(subject_dicts, feature_key):
+            filtered = []
+            for label, subjects in subject_dicts:
+                kept = {}
+                for pid, sample in subjects.items():
+                    values = np.asarray(sample.get(feature_key, np.nan), dtype=float).ravel()
+                    if values.size and np.all(np.isfinite(values)):
+                        kept[pid] = sample
+                filtered.append((label, kept))
+            return filtered
+
         def svm_predict(subject_dicts, feature_key, label_map):
             X, y, pids = [], [], []
             for label, subjects in subject_dicts:
@@ -1182,11 +1215,24 @@ def run_evaluation(sections, n_boot, train_ablations):
         for model_name, model, supplemental in models:
             say("")
             say(f"--- {model_name} zero-shot ---")
+            video_features = os.path.join(paths["nm"], "video_features.csv")
             healthy, fshd, dm = uNM.get_NM_mu_values(
-                model, loader_nm, val_opencap, device, add_meta=os.path.join(paths["nm"], "video_features.csv")
+                model, loader_nm, val_opencap, device, add_meta=video_features
             )
+            healthy_new, fshd_new, dm_new = uNM.get_NM_mu_values(
+                model, loader_nmd_disease, loader_nmd_ctl, device, add_meta=video_features
+            )
+            healthy = merge_subject_dicts(healthy, healthy_new)
+            fshd = merge_subject_dicts(fshd, fshd_new)
+            dm = merge_subject_dicts(dm, dm_new)
             ref = reference_cloud(model, train_healthy, high_performing=True)
             h_s, f_s, d_s = uNM.get_NM_mu_strides(model, loader_nm, val_opencap, device, add_meta=None)
+            h_new, f_new, d_new = uNM.get_NM_mu_strides(
+                model, loader_nmd_disease, loader_nmd_ctl, device, add_meta=None
+            )
+            h_s = merge_subject_dicts(h_s, h_new)
+            f_s = merge_subject_dicts(f_s, f_new)
+            d_s = merge_subject_dicts(d_s, d_new)
             control_dmu = patient_mean_dmu(h_s, ref)
             dm_dmu = patient_mean_dmu(d_s, ref)
             fshd_dmu = patient_mean_dmu(f_s, ref)
@@ -1201,8 +1247,16 @@ def run_evaluation(sections, n_boot, train_ablations):
                 random.seed(SEED)
                 np.random.seed(SEED)
                 torch.manual_seed(SEED)
-                acc_gait, df_gait = svm_predict(subject_dicts, "10mwt_features", label_map)
-                acc_multi, df_multi = svm_predict(subject_dicts, "parker_features", label_map)
+                # New holdouts have no video-feature rows, so those SVMs stay on
+                # the subjects whose engineered features are finite.
+                acc_gait, df_gait = svm_predict(
+                    subjects_with_finite_feature(subject_dicts, "10mwt_features"),
+                    "10mwt_features", label_map,
+                )
+                acc_multi, df_multi = svm_predict(
+                    subjects_with_finite_feature(subject_dicts, "parker_features"),
+                    "parker_features", label_map,
+                )
                 acc_z, df_z = svm_predict(subject_dicts, "mu", label_map)
                 for label, acc, frame in (
                     ("hand-engineered gait", acc_gait, df_gait),
@@ -1236,6 +1290,12 @@ def run_evaluation(sections, n_boot, train_ablations):
         h_svd, f_svd, d_svd = uNM.get_NM_svd_strides(
             components, loader_nm, val_opencap, all_angles, all_angles_no_ankle
         )
+        h_svd_new, f_svd_new, d_svd_new = uNM.get_NM_svd_strides(
+            components, loader_nmd_disease, loader_nmd_ctl, all_angles, all_angles_no_ankle
+        )
+        h_svd = merge_subject_dicts(h_svd, h_svd_new)
+        f_svd = merge_subject_dicts(f_svd, f_svd_new)
+        d_svd = merge_subject_dicts(d_svd, d_svd_new)
         ref_svd = uTraining.healthy_svd_values(components, train_healthy, all_angles, all_angles_no_ankle)
         add_group_test(
             "SVD-16", False, "SVD distance, myotonic dystrophy vs control",
@@ -1248,24 +1308,39 @@ def run_evaluation(sections, n_boot, train_ablations):
 
         say("")
         say("--- GaitEncoder fine-tuned DMU and classifiers ---")
-        for disease_name, dataset_path, tag, final_name in (
-            ("DM", paths["dm"], "DM", "NM_finetune_Healthy_DM"),
-            ("FSHD", paths["fshd"], "FSHD", "NM_finetune_Healthy_FSHD"),
-        ):
+        checkpoint_dir = os.path.join("models", "neuromuscular")
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        finetune_sets = (
+            (
+                "DM",
+                [paths["dm"], paths["nmd_dm"], paths["opencap_healthy"], paths["nmd_ctl"]],
+                "DM",
+                "NM_finetune_Healthy_DM",
+            ),
+            (
+                "FSHD",
+                [paths["fshd"], paths["nmd_fshd"], paths["opencap_healthy"], paths["nmd_ctl"]],
+                "FSHD",
+                "NM_finetune_Healthy_FSHD",
+            ),
+        )
+        for disease_name, dataset_paths, tag, final_name in finetune_sets:
             pack = nm_comparisons[("GaitEncoder", disease_name)]
             classifier = uModels.LinearClassifier(Z_DIMS, 2).to(device)
             class_mapping = {"['healthy']": 0, f"['{tag}']": 1}
             random.seed(SEED)
             np.random.seed(SEED)
             torch.manual_seed(SEED)
-            acc_ft, df_ft = uNM.run_finetune_and_svm_on_mu(
+            acc_ft, df_ft, fold_records = uNM.run_finetune_and_svm_on_mu(
                 pack["dicts"], label_map=pack["label_map"], class_names=pack["class_names"],
-                dataset_paths=[dataset_path, paths["opencap_healthy"]], joint_names=all_angles,
+                dataset_paths=dataset_paths, joint_names=all_angles,
                 vae=paper_model, classifier=classifier, device=device,
                 numJoints=len(all_angles), time_steps=time_steps, num_epochs=64,
-                scale_cache=paper_scale, save_base_path=os.path.join("models", "neuromuscular", final_name),
+                scale_cache=paper_scale,
+                save_base_path=os.path.join(checkpoint_dir, f"{final_name}_nmdholdout"),
                 batch_size=batch_size, val_loader_OpenCap=val_opencap, feature_key="mu",
-                delta=8, use_class_loss=False, class_mapping=class_mapping,
+                delta=1, use_class_loss=True, class_mapping=class_mapping,
+                reference_loader=train_opencap, return_leftout_strides=True,
             )
             df_ft = df_ft.sort_values("pid").reset_index(drop=True)
             bal, lo, hi = balanced_accuracy_ci(df_ft.y_true, df_ft.y_pred, n_boot=n_boot, seed=SEED)
@@ -1274,34 +1349,46 @@ def run_evaluation(sections, n_boot, train_ablations):
                 family="nm", supplemental=True, in_fdr=False, model="GaitEncoder",
                 analysis=f"{disease_name} balanced accuracy, fine-tuned latent",
                 estimate=bal, ci=(lo, hi), p=np.nan, n=len(df_ft),
-                notes="subject bootstrap CI; inference is the McNemar test",
+                notes="subject bootstrap CI of 5-fold left-out subjects; inference is the McNemar test",
             )
             pack["fine"] = df_ft
 
-            final_path = os.path.join(ROOT, "models", "neuromuscular", f"{final_name}_FINAL.pth")
-            tuned = uNM.finetune_final_model_all_data(
-                dataset_paths=[dataset_path, paths["opencap_healthy"]],
-                joint_names=all_angles, vae=paper_model, classifier=classifier, device=device,
-                numJoints=len(all_angles), time_steps=time_steps, num_epochs=64,
-                scale_cache=paper_scale, save_path=final_path, batch_size=batch_size,
-                delta=8, use_class_loss=False, class_mapping=class_mapping,
-            )
-            ref_ft = uTraining.get_mu_values(tuned, train_opencap, device)
-            h_ft, f_ft, d_ft = uNM.get_NM_mu_strides(tuned, loader_nm, val_opencap, device, add_meta=None)
-            disease_strides = d_ft if disease_name == "DM" else f_ft
+            control_scores = {}
+            disease_scores = {}
+            for record in fold_records:
+                held_control = patient_mean_dmu(record["healthy_strides"], record["reference"])
+                held_disease = patient_mean_dmu(record["disease_strides"], record["reference"])
+                repeated = (set(control_scores) & set(held_control)) or (set(disease_scores) & set(held_disease))
+                if repeated:
+                    raise RuntimeError(f"{disease_name} subject was scored in more than one fine-tune fold")
+                control_scores.update(held_control)
+                disease_scores.update(held_disease)
+            scored = set(control_scores) | set(disease_scores)
+            expected = set(df_ft["pid"].astype(str))
+            if scored != expected:
+                raise RuntimeError(
+                    f"{disease_name} fine-tuned DMU subjects do not match the 5-fold left-out cohort"
+                )
             add_group_test(
                 "GaitEncoder", False,
                 f"fine-tuned DMU, {disease_name} vs control",
-                patient_mean_dmu(h_ft, ref_ft),
-                patient_mean_dmu(disease_strides, ref_ft),
+                control_scores,
+                disease_scores,
                 disease_name,
             )
 
         def mcnemar_pair(model_name, supplemental, disease_name, contrast, base_df, other_df):
-            base_df = base_df.sort_values("pid")
-            other_df = other_df.sort_values("pid")
+            base_df = base_df.copy()
+            other_df = other_df.copy()
+            base_df["pid"] = base_df["pid"].astype(str)
+            other_df["pid"] = other_df["pid"].astype(str)
+            shared = sorted(set(base_df["pid"]) & set(other_df["pid"]))
+            base_df = base_df[base_df.pid.isin(shared)].sort_values("pid").reset_index(drop=True)
+            other_df = other_df[other_df.pid.isin(shared)].sort_values("pid").reset_index(drop=True)
             if not np.array_equal(base_df.pid.to_numpy(), other_df.pid.to_numpy()):
                 raise RuntimeError(f"McNemar pid mismatch for {disease_name}: {contrast}")
+            if not np.array_equal(base_df.y_true.to_numpy(), other_df.y_true.to_numpy()):
+                raise RuntimeError(f"McNemar label mismatch for {disease_name}: {contrast}")
             base_ok = base_df.y_pred.to_numpy() == base_df.y_true.to_numpy()
             other_ok = other_df.y_pred.to_numpy() == other_df.y_true.to_numpy()
             report = mcnemar_report(base_ok, other_ok)

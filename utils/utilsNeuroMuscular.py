@@ -600,9 +600,15 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
                                feature_key='mu', delta=1,
                                use_class_loss=False,
                                return_balanced_acc=True,
-                               class_mapping=None):
+                               class_mapping=None,
+                               reference_loader=None,
+                               return_leftout_strides=False):
     """
     Fine-tunes a VAE+classifier per fold and evaluates a new SVM in the updated latent space (mu).
+
+    When return_leftout_strides is set, also return one record per fold with the
+    left-out subjects' stride embeddings and that fold model's reference cloud.
+    The reference loader is the healthy cohort that is never in the test split.
     """
 
     def get_all_patient_ids(dataset_paths, joint_names):
@@ -629,10 +635,14 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
     # Get ALL patient IDs available in the training corpora (analysis + extras)
     all_available_ids = set(get_all_patient_ids(dataset_paths, joint_names))
 
+    if return_leftout_strides and reference_loader is None:
+        raise ValueError("reference_loader is required when returning left-out stride embeddings.")
+
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     all_y_true, all_y_pred = [], []
 
     muFT_rows = []  # Store rows for each fold
+    fold_records = []
     for fold_idx, (train_idx, val_idx) in enumerate(skf.split(X_all, y_all)):
         print(f"\n=== Fold {fold_idx + 1} ===")
 
@@ -672,6 +682,23 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
             )
         vae_copy.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
         vae_copy.eval()
+
+        if return_leftout_strides:
+            healthy_strides, fshd_strides, dm_strides = get_NM_mu_strides(
+                vae_copy, val_eval_loader, None, device, add_meta=None
+            )
+            if "DM" in class_names and "FSHD" not in class_names:
+                disease_strides = dm_strides
+            elif "FSHD" in class_names and "DM" not in class_names:
+                disease_strides = fshd_strides
+            else:
+                raise ValueError("Left-out DMU expects Healthy vs DM or Healthy vs FSHD.")
+            fold_records.append({
+                "fold": fold_idx + 1,
+                "healthy_strides": {pid: list(entries) for pid, entries in healthy_strides.items()},
+                "disease_strides": {pid: list(entries) for pid, entries in disease_strides.items()},
+                "reference": uTraining.get_mu_values(vae_copy, reference_loader, device),
+            })
 
         # Extract mu from fine-tuned model
         healthy_mu_FT_tr, FSHD_mu_FT_tr, DM_mu_FT_tr = get_NM_mu_values(
@@ -808,12 +835,15 @@ def run_finetune_and_svm_on_mu(subject_dicts, label_map, class_names,
     df_muFT = pd.DataFrame(muFT_rows).sort_values(["fold", "pid"]).reset_index(drop=True)
     if return_balanced_acc:
         score = balanced_accuracy_score(all_y_true, all_y_pred)
-        return score, df_muFT
+        result = (score, df_muFT)
     else:
         report = classification_report(all_y_true, all_y_pred, target_names=class_names, output_dict=True)
         acc = report['accuracy']
         f1_weighted = report['weighted avg']['f1-score']
-        return acc, f1_weighted
+        result = (acc, f1_weighted)
+    if return_leftout_strides:
+        return (*result, fold_records)
+    return result
 
 
 def get_NM_mu_strides(vae, NM_loader, healthy_loader, device, add_meta=None):
@@ -850,7 +880,8 @@ def get_NM_mu_strides(vae, NM_loader, healthy_loader, device, add_meta=None):
                     DM_values[patient_id].append(entry)
 
     process_batch(NM_loader)
-    process_batch(healthy_loader)
+    if healthy_loader is not None:
+        process_batch(healthy_loader)
 
     if add_meta is not None:
         def add_features(values_dict):

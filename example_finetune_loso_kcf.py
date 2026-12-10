@@ -4,15 +4,16 @@ example_finetune_loso_kcf.py
 LOSO *model-level* fine-tuning of gVAE with a fixed set of hyperparameters.
 For each left-out subject:
   1) Start from pretrained gVAE.
-  2) Fine-tune on all other subjects with a regression head to KCF
-     (peak_sound_knee_contact_force).
+  2) Fine-tune on all other subjects with regression heads to:
+       - KCF (peak_sound_knee_contact_force) as the main head
+       - Dampening (prepost) as an auxiliary head.
   3) Save the fold-specific model in a subfolder, with the subject ID in the name.
   4) Evaluate the left-out subject using the trained KCF regressor head.
 
 Usage:
     python example_finetune_loso_kcf.py \
         --data_folder /path/to/data \
-        --alpha 6 --beta 1 --gamma 0.1 --lr 5e-4 \
+        --alpha 6 --beta 1 --gamma 0.1 --gamma_damp 0.1 --lr 5e-4 \
         --num_epochs 100 \
         --models_dir LOSO_KCF_models
 """
@@ -39,8 +40,14 @@ from sklearn.preprocessing import LabelEncoder
 from matplotlib.lines import Line2D
 
 # Import project utilities
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
+
 import utilsModels as uModels
 import utilsTraining as uTraining
+from sklearn.linear_model import LinearRegression  # make sure this is imported
+import time
+import gc
 
 # Constants
 TIME_STEPS_PER_STRIDE = 24
@@ -271,12 +278,13 @@ def load_pretrained_model(
 ):
     """
     Load pre-trained VAE model and normalization parameters.
+    Compatible with newer models that have an extra dampening head.
     """
     mean = torch.tensor(np.load(mean_path), dtype=torch.float32).to(device)
     std = torch.tensor(np.load(std_path), dtype=torch.float32).to(device)
     std[std == 0] = 1e-6
 
-    model = uModels.VariationalAutoEncoder(
+    model = uModels.VariationalAutoEncoder_2head(
         input_dim,
         hidden_layers,
         z_dims,
@@ -291,7 +299,13 @@ def load_pretrained_model(
         state = torch.load(model_path, map_location=device, weights_only=True)
     except TypeError:
         state = torch.load(model_path, map_location=device)
-    model.load_state_dict(state)
+
+    # Allow missing keys (e.g., new dampening_regressor) for backward compatibility
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if missing:
+        print("  Missing keys when loading state_dict (expected for new heads):", missing)
+    if unexpected:
+        print("  Unexpected keys when loading state_dict:", unexpected)
 
     return model, mean, std
 
@@ -302,7 +316,7 @@ def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True)
       - last encoder block
       - μ/logvar heads
       - full decoder (smaller LR)
-      - (optionally) regression head
+      - (optionally) regression heads (KCF + dampening)
 
     Freeze:
       - early encoder layers
@@ -336,11 +350,19 @@ def set_finetune_params(model, lr_main=1e-4, lr_decoder=1e-5, use_reg_head=True)
         {"params": decoder_params, "lr": lr_decoder},
     ]
 
-    if use_reg_head and hasattr(model, "gait_speed_regressor"):
-        for p in model.gait_speed_regressor.parameters():
+    if use_reg_head:
+        reg_params = []
+        if hasattr(model, "gait_speed_regressor"):
+            reg_params += list(model.gait_speed_regressor.parameters())
+        # NEW: unfreeze dampening head too, if present
+        if hasattr(model, "dampening_regressor"):
+            reg_params += list(model.dampening_regressor.parameters())
+
+        for p in reg_params:
             p.requires_grad = True
-        param_groups.append({"params": model.gait_speed_regressor.parameters(),
-                             "lr": lr_main})
+
+        if reg_params:
+            param_groups.append({"params": reg_params, "lr": lr_main})
 
     optimizer = torch.optim.Adam(param_groups, weight_decay=1e-6)
     return optimizer
@@ -357,13 +379,20 @@ def finetune_model_for_fold(
     alpha,
     beta,
     gamma,
+    gamma_damp,
     label_key,
     save_path,
 ):
     """
     Fine-tune a NEW copy of the pretrained model on the given training data.
-    Regression head is trained to the given label_key (KCF).
+    Regression heads:
+      - main head trained to label_key (KCF)
+      - dampening head trained to 'prepost'
     """
+    # if gamma_damp is None, default to gamma
+    if gamma_damp is None:
+        gamma_damp = gamma
+
     # Fresh copy of model with pretrained weights
     model = copy.deepcopy(base_model).to(device)
     model.load_state_dict(pretrained_state)
@@ -392,14 +421,16 @@ def finetune_model_for_fold(
         use_reg_head=True,
     )
 
-    scale_cache = (alpha, beta, gamma, "MAE")
+    # scale_cache now includes both gamma (KCF) and gamma_damp (prepost)
+    scale_cache = (alpha, beta, gamma, gamma_damp, "MAE")
 
     print(
         f"    Fine-tuning for {num_epochs} epochs with "
-        f"alpha={alpha}, beta={beta}, gamma={gamma}, lr={lr}"
+        f"alpha={alpha}, beta={beta}, gamma={gamma}, "
+        f"gamma_damp={gamma_damp}, lr={lr}"
     )
 
-    train_losses, val_losses, _ = uTraining.train_vae_save_best(
+    train_losses, val_losses, _ = uTraining.train_vae_save_best_2head(
         model,
         optimizer,
         train_loader,
@@ -410,7 +441,8 @@ def finetune_model_for_fold(
         num_epochs,
         scale_cache,
         save_path,
-        label_key=label_key,
+        label_key=label_key,        # main (KCF)
+        aux_label_key="prepost",    # auxiliary (dampening)
     )
 
     # Load best weights
@@ -424,6 +456,213 @@ def finetune_model_for_fold(
     print(f"    Saved fold model to: {save_path}")
     return model
 
+def finetune_model_for_fold_kcf_label_loso(
+    base_model,
+    pretrained_state,
+    train_features,
+    train_metadata,
+    train_masks,
+    num_epochs,
+    lr,
+    alpha,
+    beta,
+    gamma,
+    gamma_damp,
+    label_key,
+    save_path,
+    exclude_pid,
+):
+    """
+    Fine-tune a NEW copy of the pretrained model on *all* subjects,
+    but KCF loss (main head) is ZEROED OUT for the subject with patientId == exclude_pid.
+
+    - Reconstruction, KL, and dampening loss still see exclude_pid's strides.
+    - KCF loss is LOSO at the label level.
+    """
+    if gamma_damp is None:
+        gamma_damp = gamma
+
+    # Fresh copy of model with pretrained weights
+    model = copy.deepcopy(base_model).to(device)
+    model.load_state_dict(pretrained_state)
+
+    # Build dataset over ALL subjects (including exclude_pid!)
+    train_dataset = CustomDataset(
+        features=[train_features],
+        metadata=train_metadata,
+        mask=[train_masks],
+    )
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=64,
+        shuffle=True,
+        collate_fn=custom_collate_fn,
+        pin_memory=True,
+    )
+
+    # For simplicity, use same loader for "val"
+    val_loader = train_loader
+
+    optimizer = set_finetune_params(
+        model,
+        lr_main=lr,
+        lr_decoder=lr / 10.0,
+        use_reg_head=True,
+    )
+
+    scale_cache = (alpha, beta, gamma, gamma_damp, "MAE")
+
+    print(
+        f"    [KCF-label-LOSO] Fine-tuning for {num_epochs} epochs with "
+        f"alpha={alpha}, beta={beta}, gamma={gamma}, "
+        f"gamma_damp={gamma_damp}, lr={lr}, exclude_pid={exclude_pid}"
+    )
+
+    best_val_loss = np.inf
+    epoch_saved = 0
+    start_time = time.perf_counter()
+    train_losses, val_losses = [], []
+
+    for epoch in range(num_epochs):
+        # ---------------- TRAIN ----------------
+        model.train()
+        train_loss_epoch = 0.0
+
+        for batch in train_loader:
+            data_train = batch["features"].float().to(device)
+            metadata = batch["metadata"]
+            mask = batch["mask"].to(device)
+
+            # Main label (KCF)
+            target_main = torch.tensor(
+                [m[label_key] for m in metadata],
+                dtype=torch.float32,
+                device=device,
+            )
+            # Aux label (dampening)
+            target_aux = torch.tensor(
+                [m["prepost"] for m in metadata],
+                dtype=torch.float32,
+                device=device,
+            )
+
+            # Identify which strides belong to exclude_pid
+            pids = [m["patientId"] for m in metadata]
+            excl_mask = torch.tensor(
+                [pid == exclude_pid for pid in pids],
+                dtype=torch.bool,
+                device=device,
+            )
+
+            optimizer.zero_grad()
+            # Forward
+            x_recon, z, mu, log_var, pred_main, pred_damp = model(data_train)
+
+            # ---- KCF label LOSO trick ----
+            # For excluded subject, set target_main = pred_main.detach(),
+            # so their contribution to MSE is ~0 and no gradient flows from them.
+            if excl_mask.any():
+                with torch.no_grad():
+                    pred_main_det = pred_main.detach()
+                target_main = target_main.clone()
+                target_main[excl_mask] = pred_main_det[excl_mask]
+
+            loss, _ = uModels.loss_function_2head(
+                x_recon, data_train, mu, log_var,
+                pred_main, target_main,
+                pred_damp, target_aux,
+                mask, scale_cache
+            )
+            loss.backward()
+            optimizer.step()
+            train_loss_epoch += loss.item()
+
+        train_losses.append(train_loss_epoch / len(train_loader))
+
+        # ---------------- VAL (same data, no KCF info from exclude_pid) ----------------
+        model.eval()
+        val_loss_epoch = 0.0
+        with torch.no_grad():
+            for batch in val_loader:
+                data_val = batch["features"].float().to(device)
+                metadata_val = batch["metadata"]
+                mask_val = batch["mask"].to(device)
+
+                target_main_val = torch.tensor(
+                    [m[label_key] for m in metadata_val],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                target_aux_val = torch.tensor(
+                    [m["prepost"] for m in metadata_val],
+                    dtype=torch.float32,
+                    device=device,
+                )
+
+                pids_val = [m["patientId"] for m in metadata_val]
+                excl_mask_val = torch.tensor(
+                    [pid == exclude_pid for pid in pids_val],
+                    dtype=torch.bool,
+                    device=device,
+                )
+
+                x_recon_val, z_val, mu_val, log_var_val, pred_main_val, pred_damp_val = \
+                    model(data_val, use_reparam=False)
+
+                if excl_mask_val.any():
+                    with torch.no_grad():
+                        pred_main_det_val = pred_main_val.detach()
+                    target_main_val = target_main_val.clone()
+                    target_main_val[excl_mask_val] = pred_main_det_val[excl_mask_val]
+
+                val_loss, _ = uModels.loss_function_2head(
+                    x_recon_val, data_val, mu_val, log_var_val,
+                    pred_main_val, target_main_val,
+                    pred_damp_val, target_aux_val,
+                    mask_val, scale_cache
+                )
+                val_loss_epoch += val_loss.item()
+
+        val_losses.append(val_loss_epoch / len(val_loader))
+
+        if (epoch + 1) % 5 == 0:
+            print(
+                f"    Epoch {epoch + 1}, "
+                f"Train Loss: {train_losses[-1]:.4f}, "
+                f"Val Loss: {val_losses[-1]:.4f}"
+            )
+
+        # Early stopping on val loss
+        if val_losses[-1] < best_val_loss:
+            best_val_loss = val_losses[-1]
+            best_model = model.state_dict()
+            torch.save(best_model, save_path)
+            epoch_saved = epoch + 1
+
+        if epoch - epoch_saved > 30:
+            print("    No improvement in val loss for 30 epochs. Stopping fine-tune.")
+            break
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    end_time = time.perf_counter()
+    print(
+        f"    [KCF-label-LOSO] Training completed in "
+        f"{(end_time - start_time) / 60:.2f} minutes. "
+        f"Best model saved at epoch {epoch_saved}"
+    )
+
+    # Load best weights
+    try:
+        best_state = torch.load(save_path, map_location=device, weights_only=True)
+    except TypeError:
+        best_state = torch.load(save_path, map_location=device)
+    model.load_state_dict(best_state)
+
+    return model
+
+
 
 # ============================================================================
 # Evaluation helpers
@@ -431,8 +670,8 @@ def finetune_model_for_fold(
 
 def predict_kcf_with_reg_head(model, features_array, batch_size=64):
     """
-    Use the VAE's regression head (originally 'gait_speed_regressor')
-    to predict KCF at stride level.
+    Use the VAE's main regression head to predict KCF at stride level.
+    Assumes model.forward returns (x_recon, z, mu, log_var, pred_main, pred_damp).
     """
     model.eval()
     feats = torch.tensor(features_array, dtype=torch.float32, device=device)
@@ -444,17 +683,64 @@ def predict_kcf_with_reg_head(model, features_array, batch_size=64):
         for start in range(0, n_strides, batch_size):
             end = start + batch_size
             batch = feats[start:end].contiguous()
-            # VAE forward: (x_recon, x_masked, mu, log_var, reg_output)
-            _, _, _, _, reg_out = model(batch, use_reparam=False)
+            # VAE forward: (x_recon, z, mu, log_var, pred_main, pred_damp)
+            _, _, _, _, reg_out, _ = model(batch, use_reparam=False)
             preds.append(reg_out.squeeze(-1).cpu().numpy())
 
     return np.concatenate(preds)
 
-
-def plot_loso_results(y_true, y_pred, pid_all, fig_name="loso_kcf_loso_model.png"):
+def predict_damp_with_reg_head(model, features_array, batch_size=64):
     """
-    Scatter of true vs predicted KCF, colored by subject ID with
-    regression line + CI via seaborn.
+    Use the VAE's dampening regression head to predict dampening at stride level.
+    Assumes model.forward returns (x_recon, z, mu, log_var, pred_main, pred_damp).
+    """
+    model.eval()
+    feats = torch.tensor(features_array, dtype=torch.float32, device=device)
+    n_strides = feats.shape[0]
+
+    preds = []
+
+    with torch.no_grad():
+        for start in range(0, n_strides, batch_size):
+            end = start + batch_size
+            batch = feats[start:end].contiguous()
+            # VAE forward: (x_recon, z, mu, log_var, pred_main, pred_damp)
+            _, _, _, _, _, pred_damp = model(batch, use_reparam=False)
+            preds.append(pred_damp.squeeze(-1).cpu().numpy())
+
+    return np.concatenate(preds)
+
+def extract_mu_from_features(model, features_array, batch_size=64):
+    """
+    Extract latent μ for each stride given features_array with shape (N_strides, T, F).
+    Assumes model.forward returns (x_recon, z, mu, log_var, ...).
+    """
+    model.eval()
+    feats = torch.tensor(features_array, dtype=torch.float32, device=device)
+    n_strides = feats.shape[0]
+
+    mu_list = []
+    with torch.no_grad():
+        for start in range(0, n_strides, batch_size):
+            end = start + batch_size
+            batch = feats[start:end].contiguous()
+            # Model forward; ignore everything except mu
+            _, _, mu, _, *rest = model(batch, use_reparam=False)
+            mu_list.append(mu.cpu().numpy())
+
+    return np.vstack(mu_list)
+
+
+def plot_loso_results(
+    y_true,
+    y_pred,
+    pid_all,
+    label_name="KCF",
+    fig_name="loso_kcf_loso_model.png",
+):
+    """
+    Scatter of true vs predicted values for a label (e.g., KCF or dampening),
+    colored by subject ID with regression line + CI via seaborn.
     """
     r2 = r2_score(y_true, y_pred)
     r, p = pearsonr(y_true, y_pred)
@@ -512,9 +798,9 @@ def plot_loso_results(y_true, y_pred, pid_all, fig_name="loso_kcf_loso_model.png
         loc="upper left",
     )
 
-    plt.xlabel("True KCF")
-    plt.ylabel("Predicted KCF")
-    plt.title(f"LOSO model-level KCF prediction\nR² = {r2:.3f}, r = {r:.3f}")
+    plt.xlabel(f"True {label_name}")
+    plt.ylabel(f"Predicted {label_name}")
+    plt.title(f"LOSO μ→{label_name} regression\nR² = {r2:.3f}, r = {r:.3f}")
 
     plt.tight_layout()
     plt.savefig(fig_name, dpi=150)
@@ -530,7 +816,7 @@ def plot_loso_results(y_true, y_pred, pid_all, fig_name="loso_kcf_loso_model.png
 
 def main(args):
     print("=" * 80)
-    print("LOSO Fine-tuning of gVAE to KCF (model-level)")
+    print("LOSO Fine-tuning of gVAE with μ→KCF and μ→dampening linear regression")
     print("=" * 80)
 
     # ---- Joint list must match your data / pretrained model ----
@@ -574,12 +860,16 @@ def main(args):
     for pid, data in patient_data.items():
         print(f"    - {pid}: {data['features'].shape[0]} strides")
 
-    # Ensure KCF column exists
+    # Ensure KCF & dampening columns exist
     target_col = args.kcf_label
     for pid, data in patient_data.items():
         if target_col not in data["metadata"].columns:
             raise KeyError(
                 f"Column '{target_col}' not found in metadata for patient {pid}"
+            )
+        if "prepost" not in data["metadata"].columns:
+            raise KeyError(
+                f"Column 'prepost' (dampening) not found in metadata for patient {pid}"
             )
 
     # ---- Prepare output dir ----
@@ -587,20 +877,22 @@ def main(args):
     os.makedirs(models_dir, exist_ok=True)
     print(f"\n[3/4] Models for each LOSO fold will be saved in: {models_dir}")
 
-    # ---- LOSO over subjects (model-level) ----
-    all_true = []
-    all_pred = []
+    # ---- LOSO over subjects ----
+    all_true_kcf = []
+    all_pred_kcf = []
+    all_true_damp = []
+    all_pred_damp = []
     all_pid = []
 
     subject_ids = list(patient_data.keys())
-    print("\n[4/4] Starting LOSO training where each fold trains a full model to KCF...")
+    print("\n[4/4] Starting LOSO: fine-tune encoder/decoder, then μ→label linear regression...")
 
     for test_pid in subject_ids:
         print("\n" + "-" * 72)
         print(f"LOSO fold: leaving out subject {test_pid}")
         print("-" * 72)
 
-        # Build training dict
+        # Build training dict (all subjects except test_pid)
         train_patient_data = {
             pid: data for pid, data in patient_data.items() if pid != test_pid
         }
@@ -608,82 +900,178 @@ def main(args):
             print("  Skipping: no training subjects if we leave out this subject.")
             continue
 
-        train_features, train_metadata, train_masks = combine_patient_data(
-            train_patient_data
-        )
+        # Combine training strides
+        # Strict LOSO: exclude test_pid entirely from fine-tuning
+        if args.loso_mode == "strict":
+            train_patient_data = {
+                pid: data for pid, data in patient_data.items() if pid != test_pid
+            }
+            if len(train_patient_data) == 0:
+                print("  Skipping: no training subjects if we leave out this subject.")
+                continue
 
-        # Train model for this fold
-        fold_model_path = os.path.join(models_dir, f"vae_loso_{test_pid}.pth")
-
-        model_fold = finetune_model_for_fold(
-            base_model=base_model,
-            pretrained_state=pretrained_state,
-            train_features=train_features,
-            train_metadata=train_metadata,
-            train_masks=train_masks,
-            num_epochs=args.num_epochs,
-            lr=args.lr,
-            alpha=args.alpha,
-            beta=args.beta,
-            gamma=args.gamma,
-            label_key=target_col,
-            save_path=fold_model_path,
-        )
-
-        # Evaluate on left-out subject using the trained KCF regressor
-        test_data = patient_data[test_pid]
-        feats_test = test_data["features"]   # (n_strides, T, F)
-        meta_test = test_data["metadata"]
-        y_true = meta_test[target_col].astype(float).values
-
-        y_pred = predict_kcf_with_reg_head(model_fold, feats_test)
-
-        if len(y_pred) != len(y_true):
-            raise ValueError(
-                f"Prediction length ({len(y_pred)}) does not match "
-                f"true length ({len(y_true)}) for subject {test_pid}"
+            train_features, train_metadata, train_masks = combine_patient_data(
+                train_patient_data
             )
 
-        all_true.append(y_true)
-        all_pred.append(y_pred)
-        all_pid.append(np.array([test_pid] * len(y_true)))
+            fold_model_path = os.path.join(models_dir, f"vae_loso_{test_pid}.pth")
 
-        fold_r2 = r2_score(y_true, y_pred)
-        fold_r, fold_p = pearsonr(y_true, y_pred)
+            model_fold = finetune_model_for_fold(
+                base_model=base_model,
+                pretrained_state=pretrained_state,
+                train_features=train_features,
+                train_metadata=train_metadata,
+                train_masks=train_masks,
+                num_epochs=args.num_epochs,
+                lr=args.lr,
+                alpha=args.alpha,
+                beta=args.beta,
+                gamma=args.gamma,
+                gamma_damp=args.gamma_damp,
+                label_key=target_col,
+                save_path=fold_model_path,
+            )
+
+        # KCF-label-LOSO: include all subjects, but zero KCF loss for test_pid
+        elif args.loso_mode == "kcf_labels_only":
+            # Use ALL subjects for recon/KL/dampening; only KCF loss is LOSO
+            train_features, train_metadata, train_masks = combine_patient_data(
+                patient_data
+            )
+
+            fold_model_path = os.path.join(
+                models_dir, f"vae_loso_kcfLabel_{test_pid}.pth"
+            )
+
+            model_fold = finetune_model_for_fold_kcf_label_loso(
+                base_model=base_model,
+                pretrained_state=pretrained_state,
+                train_features=train_features,
+                train_metadata=train_metadata,
+                train_masks=train_masks,
+                num_epochs=args.num_epochs,
+                lr=args.lr,
+                alpha=args.alpha,
+                beta=args.beta,
+                gamma=args.gamma,
+                gamma_damp=args.gamma_damp,
+                label_key=target_col,
+                save_path=fold_model_path,
+                exclude_pid=test_pid,
+            )
+        else:
+            raise ValueError(f"Unknown loso_mode: {args.loso_mode}")
+
+        # --------- Post-hoc μ→label regression on training subjects ---------
+        train_patient_data_reg = {
+            pid: data for pid, data in patient_data.items()
+            if pid != test_pid
+        }
+
+        train_features_reg, train_metadata_reg, _ = combine_patient_data(train_patient_data_reg)
+
+        mu_train = extract_mu_from_features(model_fold, train_features_reg)
+        y_train_kcf = train_metadata_reg[target_col].astype(float).values
+        y_train_damp = train_metadata_reg["prepost"].astype(float).values
+
+        # Standardize KCF on *training* subjects only
+        kcf_mean_train = y_train_kcf.mean()
+        kcf_std_train = y_train_kcf.std() or 1e-8
+        y_train_kcf_std = (y_train_kcf - kcf_mean_train) / kcf_std_train
+
+        reg_kcf = LinearRegression().fit(mu_train, y_train_kcf_std)
+        reg_damp = LinearRegression().fit(mu_train, y_train_damp)
+
+        # --------- Apply to left-out subject ---------
+        test_data = patient_data[test_pid]
+        feats_test = test_data["features"]  # (n_strides, T, F)
+        meta_test = test_data["metadata"]
+
+        mu_test = extract_mu_from_features(model_fold, feats_test)
+
+        # --- KCF ---
+        y_true_kcf = meta_test[target_col].astype(float).values
+        y_pred_kcf_std = reg_kcf.predict(mu_test)
+        # Inverse standardization back to original KCF units
+        y_pred_kcf = y_pred_kcf_std * kcf_std_train + kcf_mean_train
+
+        if len(y_pred_kcf) != len(y_true_kcf):
+            raise ValueError(
+                f"KCF prediction length ({len(y_pred_kcf)}) does not match "
+                f"true length ({len(y_true_kcf)}) for subject {test_pid}"
+            )
+
+        all_true_kcf.append(y_true_kcf)
+        all_pred_kcf.append(y_pred_kcf)
+        all_pid.append(np.array([test_pid] * len(y_true_kcf)))
+
+        fold_r2_kcf = r2_score(y_true_kcf, y_pred_kcf)
+        fold_r_kcf, fold_p_kcf = pearsonr(y_true_kcf, y_pred_kcf)
         print(
-            f"  Fold metrics for subject {test_pid}: "
-            f"R² = {fold_r2:.3f}, r = {fold_r:.3f}, p = {fold_p:.3g}"
+            f"  Fold KCF (μ→linear, train-std) metrics for subject {test_pid}: "
+            f"R² = {fold_r2_kcf:.3f}, r = {fold_r_kcf:.3f}, p = {fold_p_kcf:.3g}"
+        )
+
+        # --- Dampening (prepost) ---
+        y_true_damp = meta_test["prepost"].astype(float).values
+        y_pred_damp = reg_damp.predict(mu_test)
+
+        if len(y_pred_damp) != len(y_true_damp):
+            raise ValueError(
+                f"Dampening prediction length ({len(y_pred_damp)}) does not match "
+                f"true length ({len(y_true_damp)}) for subject {test_pid}"
+            )
+
+        all_true_damp.append(y_true_damp)
+        all_pred_damp.append(y_pred_damp)
+
+        fold_r2_damp = r2_score(y_true_damp, y_pred_damp)
+        fold_r_damp, fold_p_damp = pearsonr(y_true_damp, y_pred_damp)
+        print(
+            f"  Fold dampening (μ→linear) metrics for subject {test_pid}: "
+            f"R² = {fold_r2_damp:.3f}, r = {fold_r_damp:.3f}, p = {fold_p_damp:.3g}"
         )
 
     # Aggregate LOSO results
-    if len(all_true) == 0:
+    if len(all_true_kcf) == 0:
         print("\nNo folds were run (check data). Exiting.")
         return
 
-    y_true_all = np.concatenate(all_true)
-    y_pred_all = np.concatenate(all_pred)
+    y_true_kcf_all = np.concatenate(all_true_kcf)
+    y_pred_kcf_all = np.concatenate(all_pred_kcf)
+    y_true_damp_all = np.concatenate(all_true_damp)
+    y_pred_damp_all = np.concatenate(all_pred_damp)
     pid_all = np.concatenate(all_pid)
 
-    r2_global, r_global, p_global = plot_loso_results(
-        y_true_all,
-        y_pred_all,
+    # --- Absolute KCF metrics + plot (raw units) ---
+    r2_kcf_abs, r_kcf_abs, p_kcf_abs = plot_loso_results(
+        y_true_kcf_all,
+        y_pred_kcf_all,
         pid_all,
+        label_name="KCF",
         fig_name="loso_kcf_loso_model.png",
     )
 
-    print("\n" + "=" * 80)
-    print("LOSO model-level fine-tuning complete!")
-    print("=" * 80)
-    print("Aggregated LOSO metrics (using KCF regressor head):")
-    print(f"  R² = {r2_global:.4f}")
-    print(f"  r  = {r_global:.4f}")
-    print(f"  p  = {p_global:.4g}")
-    print("=" * 80)
+    # Dampening LOSO metrics + plot (no centering; already relative)
+    r2_damp, r_damp, p_damp = plot_loso_results(
+        y_true_damp_all,
+        y_pred_damp_all,
+        pid_all,
+        label_name="Dampening",
+        fig_name="loso_dampening_loso_model.png",
+    )
 
+    print("\n" + "=" * 80)
+    print("LOSO fine-tuning + μ→label linear regression complete!")
+    print("=" * 80)
+    print("Aggregated LOSO metrics (μ→KCF and μ→dampening):")
+    print(f"  KCF (absolute, train-std)        : R² = {r2_kcf_abs:.4f}, r = {r_kcf_abs:.4f}, p = {p_kcf_abs:.4g}")
+    print(f"  Dampening                         : R² = {r2_damp:.4f}, r = {r_damp:.4f}, p = {p_damp:.4g}")
+    print("=" * 80)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="LOSO fine-tuning of gVAE with KCF regression head (model-level)"
+        description="LOSO fine-tuning of gVAE with μ→KCF and μ→dampening linear regression"
     )
     parser.add_argument(
         "--data_folder",
@@ -712,8 +1100,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--gamma",
         type=float,
+        default=1.0,
+        help="Weight on KCF regressor term during fine-tuning.",
+    )
+    parser.add_argument(
+        "--gamma_damp",
+        type=float,
         default=0.1,
-        help="Weight on KCF regressor MAE term.",
+        help="Weight on dampening regressor term during fine-tuning.",
     )
     parser.add_argument(
         "--lr",
@@ -732,6 +1126,17 @@ if __name__ == "__main__":
         type=str,
         default="LOSO_KCF_models",
         help="Directory in which to save fold-specific models.",
+    )
+    parser.add_argument(
+        "--loso_mode",
+        type=str,
+        default="strict",
+        choices=["strict", "kcf_labels_only"],
+        help=(
+            "'strict' = left-out subject not used at all during fine-tuning; "
+            "'kcf_labels_only' = left-out subject included for recon/KL/dampening "
+            "but excluded from KCF loss."
+        ),
     )
 
     args = parser.parse_args()
