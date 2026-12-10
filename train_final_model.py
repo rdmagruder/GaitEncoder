@@ -501,6 +501,12 @@ def run_three_way_classifier_cv(
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
     all_y_true, all_y_pred = [], []
     all_rows = []
+    fold_sv_totals = []
+
+    inv_label_map = {v: k for k, v in label_map.items()}
+    # sklearn n_support_ is ordered by sorted unique class labels
+    sorted_class_ids = sorted(set(y))
+    sorted_class_names = [inv_label_map[i] for i in sorted_class_ids]
 
     for fold_idx, (train_index, test_index) in enumerate(skf.split(X, y), start=1):
         clf = SVC(kernel="rbf", C=1, gamma="scale", class_weight="balanced")
@@ -513,9 +519,29 @@ def run_three_way_classifier_cv(
                 {"pid": pid, "fold": fold_idx, "y_true": int(yt), "y_pred": int(yp)}
             )
 
+        n_train = len(train_index)
+        n_sv_total = int(clf.support_vectors_.shape[0])
+        fold_sv_totals.append(n_sv_total)
+        n_sv_per_class = {
+            name: int(n)
+            for name, n in zip(sorted_class_names, clf.n_support_)
+        }
+        per_class_str = ", ".join(
+            f"{name}={n_sv_per_class[name]}" for name in sorted_class_names
+        )
+        print(
+            f"  Fold {fold_idx}: {n_sv_total}/{n_train} support vectors retained "
+            f"({n_sv_total / n_train * 100:.1f}% of train); per class: {per_class_str}"
+        )
+
     bal_acc = balanced_accuracy_score(all_y_true, all_y_pred)
     print(f"\n{plot_title}")
     print(f"Balanced accuracy: {bal_acc:.4f}")
+    print(
+        f"SVM support vectors (mean ± std over folds): "
+        f"{np.mean(fold_sv_totals):.1f} ± {np.std(fold_sv_totals):.1f} "
+        f"(range {min(fold_sv_totals)}–{max(fold_sv_totals)})"
+    )
     print(classification_report(all_y_true, all_y_pred, target_names=class_names))
 
     df_preds = pd.DataFrame(all_rows).sort_values(["fold", "pid"]).reset_index(drop=True)

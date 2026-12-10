@@ -32,6 +32,9 @@ from datetime import datetime
 from collections import defaultdict
 
 # Import joint names & loaders & model builder from script 1
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
+
 from example_finetune import (
     JOINT_NAMES,
     TIME_STEPS_PER_STRIDE,
@@ -613,6 +616,107 @@ def groupkfold_mlp_cv(
 
     return fold_rmses
 
+def select_best_mlp_hyperparams_groupkfold(
+        X_train, Y_train, pid_train,
+        z_dim, input_dim,
+        param_grid,
+        n_splits=5,
+        seed=42
+):
+    """
+    Inner CV (GroupKFold by subject) to select traversal MLP hyperparameters.
+    Returns: best_config (dict), cv_table (list of dict rows)
+    """
+    from sklearn.model_selection import GroupKFold
+
+    gkf = GroupKFold(n_splits=n_splits)
+    groups = pid_train
+
+    cv_rows = []
+    best_cfg = None
+    best_score = float("inf")
+
+    for cfg in param_grid:
+        fold_scores = []
+
+        for fold_idx, (tr_idx, va_idx) in enumerate(gkf.split(X_train, Y_train, groups)):
+            set_seed(seed)
+
+            X_tr, Y_tr = X_train[tr_idx], Y_train[tr_idx]
+            X_va, Y_va = X_train[va_idx], Y_train[va_idx]
+
+            tr_ds = TraversalPairDataset(X_tr, Y_tr)
+            va_ds = TraversalPairDataset(X_va, Y_va)
+            tr_loader = DataLoader(tr_ds, batch_size=cfg["batch_size"], shuffle=True)
+            va_loader = DataLoader(va_ds, batch_size=cfg["batch_size"], shuffle=False)
+
+            model = LatentTraversalMLP(
+                input_dim=input_dim, z_dim=z_dim, hidden_dim=cfg["hidden_dim"]
+            ).to(device)
+
+            optim = torch.optim.Adam(
+                model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"]
+            )
+            loss_fn = nn.MSELoss()
+
+            # ---- train with best-on-val selection (like your train/val loop idea) ----
+            best_val_mse = float("inf")
+            best_state = None
+            patience = cfg.get("patience", 30)
+            bad = 0
+
+            for epoch in range(cfg["num_epochs"]):
+                model.train()
+                for xb, yb in tr_loader:
+                    xb = xb.to(device); yb = yb.to(device)
+                    optim.zero_grad()
+                    preds = model(xb)
+                    loss = loss_fn(preds, yb)
+                    loss.backward()
+                    optim.step()
+
+                # val MSE
+                model.eval()
+                val_sq_err = 0.0
+                n_val = 0
+                with torch.no_grad():
+                    for xb, yb in va_loader:
+                        xb = xb.to(device); yb = yb.to(device)
+                        preds = model(xb)
+                        val_sq_err += ((preds - yb) ** 2).sum().item()
+                        n_val += yb.numel()
+
+                val_mse = val_sq_err / max(n_val, 1)
+                if val_mse < best_val_mse:
+                    best_val_mse = val_mse
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    bad = 0
+                else:
+                    bad += 1
+                    if bad >= patience:
+                        break
+
+            # restore best
+            if best_state is not None:
+                model.load_state_dict(best_state)
+
+            fold_scores.append(float(np.sqrt(best_val_mse)))  # RMSE
+
+        mean_rmse = float(np.mean(fold_scores))
+        std_rmse = float(np.std(fold_scores))
+
+        row = dict(cfg)
+        row.update({"cv_mean_rmse": mean_rmse, "cv_std_rmse": std_rmse})
+        cv_rows.append(row)
+
+        print(f"[Inner-CV] cfg={cfg} -> mean RMSE={mean_rmse:.6f} ± {std_rmse:.6f}")
+
+        if mean_rmse < best_score:
+            best_score = mean_rmse
+            best_cfg = cfg
+
+    print(f"\n[Inner-CV] Best cfg: {best_cfg} (mean RMSE={best_score:.6f})")
+    return best_cfg, cv_rows
 
 def train_mlp_full(
         X, Y,
@@ -716,7 +820,10 @@ def mlp_kcf_recommendations(
         weight_val = float(weight_vals[0]) if use_weight else 0.0
 
         # Load subject-specific μ+weight → KCF regressor
-        reg_path = os.path.join(kcf_reg_dir, f"kcf_reg_mu_plus_weight_{pid}.pkl")
+        if use_weight:
+            reg_path = os.path.join(kcf_reg_dir, f"kcf_reg_mu_plus_weight_{pid}.pkl")
+        else:
+            reg_path = os.path.join(kcf_reg_dir, f"kcf_reg_mu_only_{pid}.pkl")
         if not os.path.isfile(reg_path):
             print(f"  [MLP KCF] Subject {pid}: regressor file not found at {reg_path}, skipping.")
             continue
@@ -794,69 +901,81 @@ def mlp_kcf_recommendations_loso_traversal(
         kcf_reg_dir,
         num_levels=5,
         src_level=3,
-        use_weight=True,
-        hidden_dim=64,
-        num_epochs=300,
-        batch_size=64,
-        lr=1e-3,
-        weight_decay=1e-6,
+        use_weight=False,
+        # --- hyperparam search space (defaults are fine; override as needed) ---
+        param_grid=None,
+        cv_splits=5,
+        cv_seed=42,
 ):
-    """
-    LOSO traversal + LOSO KCF:
-
-    For each subject pid:
-      - Train a traversal MLP ONLY on traversal pairs from OTHER subjects
-        (X_pairs[pid_pairs != pid], Y_pairs[pid_pairs != pid]).
-      - Assume we have observed this subject at src_level only.
-      - Use the subject-specific traversal MLP to generate μ for each level.
-      - Use that subject's LOSO μ+weight → KCF regressor from kcf_reg_dir
-        to estimate mean KCF per level.
-      - Choose the recommended level = argmin predicted KCF.
-      - Compute regret relative to the subject's true best KCF level
-        (computed from their actual KCF per level).
-
-    This is fully LOSO with respect to:
-      - KCF labels (via saved LOSO regressors),
-      - Traversal mapping (MLP never trained on the test subject's pairs).
-    """
     recs = []
+
+    # -----------------------------
+    # 0) Defaults: small, sensible grid
+    # -----------------------------
+    if param_grid is None:
+        param_grid = [
+            {"hidden_dim": 16, "lr": 1e-3, "weight_decay": 1e-6, "num_epochs": 300, "batch_size": 64, "patience": 30},
+            {"hidden_dim": 16, "lr": 1e-4, "weight_decay": 1e-6, "num_epochs": 300, "batch_size": 64, "patience": 30},
+            {"hidden_dim": 32, "lr": 1e-3, "weight_decay": 1e-6, "num_epochs": 300, "batch_size": 64, "patience": 30},
+            {"hidden_dim": 32, "lr": 1e-4, "weight_decay": 1e-6, "num_epochs": 300, "batch_size": 64, "patience": 30},
+            {"hidden_dim": 64, "lr": 1e-3, "weight_decay": 1e-6, "num_epochs": 300, "batch_size": 64, "patience": 30},
+            {"hidden_dim": 64, "lr": 1e-4, "weight_decay": 1e-6, "num_epochs": 300, "batch_size": 64, "patience": 30},
+        ]
+
+    # Basic dims
+    z_dim = int(Y_pairs.shape[1])
+    input_dim_trav = int(X_pairs.shape[1])
 
     # Subject list determined by mu_dict / patient_data
     all_pids = sorted(mu_dict.keys())
-    print("\n[MLP KCF LOSO] Starting LOSO traversal + LOSO KCF recommendations...")
+    print("\n[MLP KCF LOSO] Starting: GLOBAL traversal CV/train + LOSO KCF recommendations...")
+
+    # -----------------------------
+    # 1) CV traversal hyperparams on ALL subjects (GroupKFold by pid_pairs)
+    # -----------------------------
+    print("\n[MLP KCF LOSO] (1/3) Selecting traversal MLP hyperparams via GroupKFold CV on ALL subjects...")
+    best_cfg, cv_rows = select_best_mlp_hyperparams_groupkfold(
+        X_train=X_pairs,
+        Y_train=Y_pairs,
+        pid_train=pid_pairs,  # groups for CV
+        z_dim=z_dim,
+        input_dim=input_dim_trav,
+        param_grid=param_grid,
+        n_splits=cv_splits,
+        seed=cv_seed,
+    )
+
+    # -----------------------------
+    # 2) Train ONE final traversal MLP on ALL pairs with best hyperparams
+    # -----------------------------
+    print(f"\n[MLP KCF LOSO] (2/3) Training ONE global traversal MLP on ALL pairs with best cfg: {best_cfg}")
+    mlp_model = train_mlp_full(
+        X_pairs,
+        Y_pairs,
+        z_dim=z_dim,
+        input_dim=input_dim_trav,
+        hidden_dim=best_cfg["hidden_dim"],
+        num_epochs=best_cfg["num_epochs"],
+        batch_size=best_cfg["batch_size"],
+        lr=best_cfg["lr"],
+        weight_decay=best_cfg["weight_decay"],
+    )
+    mlp_model.eval()
+
+    # -----------------------------
+    # 3) LOSO KCF recommendation per subject using subject-specific LOSO regressor
+    # -----------------------------
+    print("\n[MLP KCF LOSO] (3/3) Per-subject LOSO KCF recommendation using GLOBAL traversal MLP...")
 
     for pid in all_pids:
-        # 1) Build LOSO training set for traversal MLP (exclude this pid)
-        train_mask = (pid_pairs != pid)
-        if not np.any(train_mask):
-            print(f"  [MLP KCF LOSO] No traversal pairs left after excluding {pid}, skipping.")
+        # Gather subject-specific μ, dampening, KCF, weight
+        if pid not in patient_data:
+            print(f"  [MLP KCF LOSO] Subject {pid}: not in patient_data, skipping.")
             continue
 
-        X_train = X_pairs[train_mask]
-        Y_train = Y_pairs[train_mask]
-
-        # 2) Train traversal MLP on OTHER subjects only
-        z_dim = Y_train.shape[1]
-        input_dim_trav = X_train.shape[1]
-
-        print(f"\n[MLP KCF LOSO] Training traversal MLP for test subject {pid} "
-              f"on {X_train.shape[0]} pairs from other subjects...")
-        mlp_model = train_mlp_full(
-            X_train,
-            Y_train,
-            z_dim=z_dim,
-            input_dim=input_dim_trav,
-            hidden_dim=hidden_dim,
-            num_epochs=num_epochs,
-            batch_size=batch_size,
-            lr=lr,
-            weight_decay=weight_decay,
-        )
-        mlp_model.eval()
-
-        # 3) Gather subject-specific μ, dampening, KCF, weight
         data = patient_data[pid]
         meta = data["metadata"]
+
         mu = mu_dict[pid]["mu"]
         damp = mu_dict[pid]["prepost"]
 
@@ -869,18 +988,20 @@ def mlp_kcf_recommendations_loso_traversal(
         weight_vals = meta["weight"].astype(float).values
 
         n_strides = mu.shape[0]
-        assert len(kcf_vals) == len(damp) == len(weight_vals) == n_strides
+        assert len(kcf_vals) == len(damp) == len(weight_vals) == n_strides, \
+            f"Length mismatch for {pid}: mu={n_strides}, kcf={len(kcf_vals)}, damp={len(damp)}, weight={len(weight_vals)}"
 
         levels_subj = np.unique(damp)
         if src_level not in levels_subj:
             print(f"  [MLP KCF LOSO] Subject {pid}: no data at src_level={src_level}, skipping.")
             continue
 
-        # True mean KCF per level for this subject
+        # True mean KCF per available level for this subject
         true_kcf_by_level = {}
         for lvl in levels_subj:
             m = (damp == lvl)
-            true_kcf_by_level[lvl] = float(kcf_vals[m].mean())
+            if np.any(m):
+                true_kcf_by_level[int(lvl)] = float(kcf_vals[m].mean())
 
         if not true_kcf_by_level:
             print(f"  [MLP KCF LOSO] Subject {pid}: no valid KCF levels, skipping.")
@@ -889,66 +1010,87 @@ def mlp_kcf_recommendations_loso_traversal(
         true_best_level = min(true_kcf_by_level, key=true_kcf_by_level.get)
         true_best_kcf = true_kcf_by_level[true_best_level]
 
-        # μ_src_mean from this subject at src_level
+        # Anchor μ_src_mean from this subject at src_level
         src_mask = (damp == src_level)
-        mu_src_mean = mu[src_mask].mean(axis=0)
+        mu_src_mean = mu[src_mask].mean(axis=0).astype(np.float32)
+
+        # Weight (if used). Use subject-level constant (first stride).
         weight_val = float(weight_vals[0]) if use_weight else 0.0
 
-        # 4) Load subject-specific LOSO μ+weight → KCF regressor
-        reg_path = os.path.join(kcf_reg_dir, f"kcf_reg_mu_plus_weight_{pid}.pkl")
+        # Load subject-specific LOSO μ(+weight) -> KCF regressor
+        if use_weight:
+            reg_path = os.path.join(kcf_reg_dir, f"kcf_reg_mu_plus_weight_{pid}.pkl")
+        else:
+            reg_path = os.path.join(kcf_reg_dir, f"kcf_reg_mu_only_{pid}.pkl")
+
         if not os.path.isfile(reg_path):
             print(f"  [MLP KCF LOSO] Subject {pid}: regressor file not found at {reg_path}, skipping.")
             continue
+
         reg = joblib.load(reg_path)
 
-        # 5) Predict KCF per level using LOSO traversal MLP + LOSO KCF regressor
+        # Predict KCF per level using GLOBAL traversal MLP + subject's LOSO KCF regressor
         pred_kcf_by_level = {}
-        for lvl in levels_subj:
+
+        for lvl in sorted(true_kcf_by_level.keys()):
+            lvl = int(lvl)
+
             if lvl == src_level:
-                # Use actual μ at src_level as anchor
                 mu_lvl = mu_src_mean
             else:
+                # one-hot encode src/tgt
                 src_oh = np.zeros(num_levels, dtype=np.float32)
                 tgt_oh = np.zeros(num_levels, dtype=np.float32)
                 src_oh[src_level - 1] = 1.0
                 tgt_oh[lvl - 1] = 1.0
 
-                x = np.concatenate([mu_src_mean, src_oh, tgt_oh], axis=0)
+                x = np.concatenate([mu_src_mean, src_oh, tgt_oh], axis=0).astype(np.float32)
                 x_t = torch.tensor(x[None, :], dtype=torch.float32, device=device)
 
                 with torch.no_grad():
-                    mu_pred = mlp_model(x_t).cpu().numpy()[0]
+                    mu_pred = mlp_model(x_t).cpu().numpy()[0].astype(np.float32)
+
                 mu_lvl = mu_pred
 
             if use_weight:
-                X_reg = np.concatenate([mu_lvl, [weight_val]])
+                X_reg = np.concatenate([mu_lvl, np.array([weight_val], dtype=np.float32)], axis=0)
             else:
                 X_reg = mu_lvl
 
             pred_kcf = float(reg.predict(X_reg[None, :])[0])
             pred_kcf_by_level[lvl] = pred_kcf
 
-        # 6) Choose recommended level = argmin predicted KCF, compute regret
+        # Choose recommended level = argmin predicted KCF (among available levels)
         rec_level = min(pred_kcf_by_level, key=pred_kcf_by_level.get)
+
         true_rec_kcf = true_kcf_by_level[rec_level]
         pred_rec_kcf = pred_kcf_by_level[rec_level]
         regret = true_rec_kcf - true_best_kcf
 
         recs.append({
             "pid": pid,
-            "rec_level": rec_level,
-            "true_best_level": true_best_level,
-            "regret": regret,
-            "true_rec_kcf": true_rec_kcf,
-            "true_best_kcf": true_best_kcf,
-            "pred_rec_kcf": pred_rec_kcf,
+            "rec_level": int(rec_level),
+            "true_best_level": int(true_best_level),
+            "regret": float(regret),
+            "true_rec_kcf": float(true_rec_kcf),
+            "true_best_kcf": float(true_best_kcf),
+            "pred_rec_kcf": float(pred_rec_kcf),
+            # optional: keep predicted KCFs (useful for debugging / plots)
+            "pred_kcf_by_level": pred_kcf_by_level,
+            "true_kcf_by_level": true_kcf_by_level,
+            # optional: record traversal config used globally
+            "trav_hidden_dim": int(best_cfg["hidden_dim"]),
+            "trav_lr": float(best_cfg["lr"]),
+            "trav_weight_decay": float(best_cfg["weight_decay"]),
+            "trav_num_epochs": int(best_cfg["num_epochs"]),
+            "trav_batch_size": int(best_cfg["batch_size"]),
         })
 
     if not recs:
-        print("\n[MLP KCF LOSO] No valid subjects for LOSO MLP-based recommendation analysis.")
+        print("\n[MLP KCF LOSO] No valid subjects for recommendation analysis.")
         return []
 
-    print("\n[MLP KCF LOSO] Per-subject recommendations (LOSO traversal + LOSO KCF):")
+    print("\n[MLP KCF LOSO] Per-subject recommendations (GLOBAL traversal + LOSO KCF):")
     for r in recs:
         print(
             f"  Subject {r['pid']}: "
@@ -960,11 +1102,12 @@ def mlp_kcf_recommendations_loso_traversal(
             f"pred KCF at rec = {r['pred_rec_kcf']:.3f})"
         )
 
-    regrets = np.array([r["regret"] for r in recs])
+    regrets = np.array([r["regret"] for r in recs], dtype=float)
     print("\n[MLP KCF LOSO] Summary across subjects:")
     print(f"  mean regret   = {regrets.mean():.3f}")
     print(f"  median regret = {np.median(regrets):.3f}")
     print(f"  max regret    = {regrets.max():.3f}")
+
     return recs
 
 # helpers
@@ -1049,97 +1192,6 @@ def main(args):
     y_kcf_all = np.concatenate(kcf_list)
     pid_all = np.array(pid_list)
 
-    # # 3) Arithmetic traversal analysis
-    # print("\n[3/5] Arithmetic (global-mean) traversal analysis:")
-    # subject_loso_global_traversal_analysis(
-    #     vae_model,
-    #     patient_data,
-    #     levels=tuple(range(1, args.num_levels + 1)),
-    #     src_level=args.src_level
-    # )
-    #
-    # # Baseline regret for fixed clinical level
-    # baseline_regret_simple(
-    #     damp_all=damp_all,
-    #     y_kcf_all=y_kcf_all,
-    #     pid_all=pid_all,
-    #     strategy="fixed",
-    #     fixed_level=args.src_level,
-    # )
-    #
-    # # Baseline regret for subject-specific clinic-like choices around ~0.8
-    # baseline_regret_clinic_like(
-    #     damp_all=damp_all,
-    #     y_kcf_all=y_kcf_all,
-    #     pid_all=pid_all,
-    #     clinic_levels_dict=CLINIC_BASELINE_LEVELS,
-    # )
-    #
-    #
-    # # 4) MLP traversal: build pairs, GroupKFold CV, full training
-    # print("\n[4/5] Building traversal pairs and running MLP CV...")
-    # X_pairs, Y_pairs, pid_pairs, z_dim, input_dim_trav = build_traversal_pairs(
-    #     mu_dict, num_levels=args.num_levels
-    # )
-    #
-    # _ = groupkfold_mlp_cv(
-    #     X_pairs,
-    #     Y_pairs,
-    #     pid_pairs,
-    #     z_dim=z_dim,
-    #     input_dim=input_dim_trav,
-    #     hidden_dim=args.mlp_hidden_dim,
-    #     num_epochs=args.mlp_epochs,
-    #     batch_size=args.mlp_batch_size,
-    #     lr=args.mlp_lr,
-    #     weight_decay=args.mlp_weight_decay,
-    #     n_splits=args.cv_splits
-    # )
-    #
-    # # 4b) LOSO traversal + LOSO KCF recommendation
-    # print("\n[4+5/5] LOSO traversal + LOSO KCF recommendation...")
-    # mlp_kcf_recs = mlp_kcf_recommendations_loso_traversal(
-    #     X_pairs=X_pairs,
-    #     Y_pairs=Y_pairs,
-    #     pid_pairs=pid_pairs,
-    #     patient_data=patient_data,
-    #     mu_dict=mu_dict,
-    #     kcf_reg_dir=args.kcf_reg_dir,
-    #     num_levels=args.num_levels,
-    #     src_level=args.src_level,
-    #     use_weight=True,
-    #     hidden_dim=args.mlp_hidden_dim,
-    #     num_epochs=args.mlp_epochs,
-    #     batch_size=args.mlp_batch_size,
-    #     lr=args.mlp_lr,
-    #     weight_decay=args.mlp_weight_decay,
-    # )
-
-    # print("\n[4b/5] Training final traversal MLP on all pairs...")
-    # mlp_model = train_mlp_full(
-    #     X_pairs,
-    #     Y_pairs,
-    #     z_dim=z_dim,
-    #     input_dim=input_dim_trav,
-    #     hidden_dim=args.mlp_hidden_dim,
-    #     num_epochs=args.mlp_epochs,
-    #     batch_size=args.mlp_batch_size,
-    #     lr=args.mlp_lr,
-    #     weight_decay=args.mlp_weight_decay
-    # )
-    #
-    # # 5) Use saved KCF regressors + MLP traversal to recommend dampening
-    # print("\n[5/5] MLP-based KCF recommendation using saved regressors...")
-    # os.makedirs(args.kcf_reg_dir, exist_ok=True)
-    # mlp_kcf_recs = mlp_kcf_recommendations(
-    #     mlp_model=mlp_model,
-    #     mu_dict=mu_dict,
-    #     patient_data=patient_data,
-    #     kcf_reg_dir=args.kcf_reg_dir,
-    #     num_levels=args.num_levels,
-    #     src_level=args.src_level,
-    #     use_weight=True,
-    # )
 
     results_rows = []
 
@@ -1203,12 +1255,7 @@ def main(args):
             kcf_reg_dir=args.kcf_reg_dir,
             num_levels=args.num_levels,
             src_level=src_level,
-            use_weight=True,
-            hidden_dim=args.mlp_hidden_dim,
-            num_epochs=args.mlp_epochs,
-            batch_size=args.mlp_batch_size,
-            lr=args.mlp_lr,
-            weight_decay=args.mlp_weight_decay,
+            use_weight=False,
         )
 
         if latent_recs:

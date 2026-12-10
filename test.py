@@ -21,7 +21,8 @@ from sklearn.svm import SVC
 from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
 import pandas as pd
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, ttest_rel
+from statsmodels.stats.anova import AnovaRM
 import os
 import random
 import math
@@ -610,40 +611,13 @@ train_loader_surgery, val_loader_surgery = makeDataset_noWeighting(HOA_datasets,
 surgical_effect, surgical_train_avg_pre, surgical_train_avg_post = uSurgery.compute_surgical_effect(train_loader_surgery)
 _, surgical_val_avg_pre, surgical_val_avg_post = uSurgery.compute_surgical_effect(val_loader_surgery)
 
-# Compute RMSE for train, val, and test
-surgical_train_rmse, surgical_train_mae = uSurgery.compute_rmse(train_loader_surgery, surgical_effect)
-surgical_val_rmse, surgical_val_mae = uSurgery.compute_rmse(val_loader_surgery, surgical_effect)
-
-# %% Train a surgical predictor
-
-# Define the Transistor model
-zTransistor_path = r"Final_zTransistor.pth"
-zTransistor = uModels.Z_to_Zprime(z_dims, hidden_layers=surgical_hidden_layers, dropout=0.1).to(device)
-zTransistor_optimizer = torch.optim.Adam(zTransistor.parameters(), lr=1e-3)
-if os.path.exists(zTransistor_path):
-    zTransistor.load_state_dict(torch.load(zTransistor_path, weights_only=True))
-    zTransistor.eval()
-    print("Loaded zTransistor model")
-else:
-    zTransistor = uSurgery.predict_reconstruction(zTransistor, zTransistor_optimizer, model, surgical_train_avg_pre, surgical_train_avg_post, device, numJoints, time_steps, zTrans_epochs, verbose=True)
-    zTransistor.eval()
-    torch.save(zTransistor.state_dict(), zTransistor_path)
-
-# #Define a surgery only Transistor model
-# zTransistor_surgery = uModels.Z_to_Zprime(z_dims, hidden_layers=[32], dropout=0.2).to(device)
-# zTransistor_surgery_optimizer = torch.optim.Adam(zTransistor_surgery.parameters(), lr=1e-3)
-# zTransistor_surgery = uSurgery.predict_reconstruction(zTransistor_surgery, zTransistor_surgery_optimizer, surgical_model, surgical_train_avg_pre, surgical_train_avg_post, device, numJoints, time_steps, zTrans_epochs, True)
-# zTransistor_surgery.eval()
-
-
-# %% Evaluate Surgical Predictor
-
-z_rmse_train, z_mae_train = uSurgery.evaluate_model(zTransistor, model, surgical_train_avg_pre, surgical_train_avg_post, device)
-z_rmse_val, z_mae_val = uSurgery.evaluate_model(zTransistor, model, surgical_val_avg_pre, surgical_val_avg_post, device)
-
-# z_rmse_train_surgery, _ = uSurgery.evaluate_model(zTransistor_surgery, surgical_model, surgical_train_avg_pre, surgical_train_avg_post, device)
-# z_rmse_val_surgery, _ = uSurgery.evaluate_model(zTransistor_surgery, surgical_model, surgical_val_avg_pre, surgical_val_avg_post, device)
-# z_rmse_test_surgery, _ = uSurgery.evaluate_model(zTransistor_surgery, surgical_model, surgical_test_avg_pre, surgical_test_avg_post, device)
+# Apply train surgical effect to patient-mean pre kinematics (train + val)
+surgical_train_rmse, surgical_train_mae = uSurgery.apply_surgical_effect_to_patient_means(
+    surgical_effect, surgical_train_avg_pre, surgical_train_avg_post
+)
+surgical_val_rmse, surgical_val_mae = uSurgery.apply_surgical_effect_to_patient_means(
+    surgical_effect, surgical_val_avg_pre, surgical_val_avg_post
+)
 
 # %% Calculating means and standard errors for RMSE
 def mean_se(rmse_dict):
@@ -652,55 +626,6 @@ def mean_se(rmse_dict):
     se = np.std(values, ddof=1) / np.sqrt(len(values))  # Standard error
     return mean, se
 
-# # Compute means and standard errors
-# surgical_train_mean, surgical_train_se = mean_se(surgical_train_rmse)
-# surgical_val_mean, surgical_val_se = mean_se(surgical_val_rmse)
-# z_train_mean, z_train_se = mean_se(z_rmse_train)
-# z_val_mean, z_val_se = mean_se(z_rmse_val)
-# z_train_mean_surgery, z_train_se_surgery = mean_se(z_rmse_train_surgery)
-# z_val_mean_surgery, z_val_se_surgery = mean_se(z_rmse_val_surgery)
-# z_test_mean_surgery, z_test_se_surgery = mean_se(z_rmse_test_surgery)
-
-# Print results
-# print(f"Average Surgery Train RMSE: {surgical_train_mean:.4f} ± {surgical_train_se:.4f}")
-# print(f"Average Surgery Validation RMSE: {surgical_val_mean:.4f} ± {surgical_val_se:.4f}")
-# print(f"Average Surgery Test RMSE: {surgical_test_mean:.4f} ± {surgical_test_se:.4f}")
-# print()
-# print(f"Hip OA Model Predicted Train RMSE: {z_train_mean_surgery:.4f} ± {z_train_se_surgery:.4f}")
-# print(f"Hip OA Model Predicted Validation RMSE: {z_val_mean_surgery:.4f} ± {z_val_se_surgery:.4f}")
-# # print(f"Hip OA Model Predicted Test RMSE: {z_test_mean_surgery:.4f} ± {z_test_se_surgery:.4f}")
-# print()
-# print(f"Foundational Model Predicted Train RMSE: {z_train_mean:.4f} ± {z_train_se:.4f}")
-# print(f"Foundational Model Predicted Validation RMSE: {z_val_mean:.4f} ± {z_val_se:.4f}")
-# # print(f"Foundational Model Predicted Test RMSE: {z_test_mean:.4f} ± {z_test_se:.4f}")
-
-# %% Calculating means and standard errors for MAE
-surgical_train_mean_mae, surgical_train_se_mae = mean_se(surgical_train_mae)
-surgical_val_mean_mae, surgical_val_se_mae = mean_se(surgical_val_mae)
-z_train_mean_mae, z_train_se_mae = mean_se(z_mae_train)
-z_val_mean_mae, z_val_se_mae = mean_se(z_mae_val)
-
-# Print results
-print()
-print(f"Average Surgery Train MAE: {surgical_train_mean_mae:.4f} ± {surgical_train_se_mae:.4f}")
-print(f"Average Surgery Validation MAE: {surgical_val_mean_mae:.4f} ± {surgical_val_se_mae:.4f}")
-print()
-print(f"Foundational Model Predicted Train MAE: {z_train_mean_mae:.4f} ± {z_train_se_mae:.4f}")
-print(f"Foundational Model Predicted Validation MAE: {z_val_mean_mae:.4f} ± {z_val_se_mae:.4f}")
-# print(f"Foundational Model Predicted Test MAE: {z_test_mean_mae:.4f} ± {z_test_se_mae:.4f}")
-
-
-# %% Statistical Testing
-
-print()
-print("Paired T-Test for Foundational Model and Average Surgery (MAE): Training")
-df_melted_train, significance_train = uSurgery.compute_paired_ttest(surgical_train_mae, z_mae_train, "MAE", dataset_tag="Training")
-print("Paired T-Test for Foundational Model and Average Surgery (MAE): Validation")
-df_melted_val, significance_val = uSurgery.compute_paired_ttest(surgical_val_mae, z_mae_val, "MAE", dataset_tag="Validation", savepath="surgery_validation_ttest.svg")
-print()
-
-uSurgery.plot_ztransistor_hip_prediction(zTransistor, model, surgical_train_avg_pre, surgical_train_avg_post, surgical_val_avg_pre, surgical_val_avg_post, all_angles, device, 'contra')
-
 
 # %% Neuromuscular Disorders
 # Load the datasets
@@ -708,56 +633,13 @@ NM_file_path = r"C:\Users\MoBL2\DATA\AddBiomechanics\ScottNM\Metadata.csv"
 NM_features_path = r"C:\Users\MoBL2\DATA\CleanedStrides\OpenCap_NM\video_features.csv"
 healthy_mu, FSHD_mu, DM_mu = uNM.get_NM_mu_values(model, loader_NM, val_loader_OpenCap_noWeighting, device, add_meta=NM_features_path)
 
-# Get the average and std of mu
-# healthy_mu_list = [v['mu'] for v in healthy_mu.values()]
-# healthy_mu_avg = np.mean(healthy_mu_list, axis=0)
-# healthy_mu_std = np.std(healthy_mu_list, axis=0)
-# FSHD_mu_list = [v['mu'] for v in FSHD_mu.values()]
-# FSHD_mu_avg = np.mean(FSHD_mu_list, axis=0)
-# FSHD_mu_std = np.std(FSHD_mu_list, axis=0)
-# DM_mu_list = [v['mu'] for v in DM_mu.values()]
-# DM_mu_avg = np.mean(DM_mu_list, axis=0)
-# DM_mu_std = np.std(DM_mu_list, axis=0)
 
 # Get general healthy mu
 ALL_healthy_mu = uTraining.healthy_mu_values(model, train_loader_healthy_noWeighting, device)
 #
-# # # Get the average and std of mu
-# # ALL_healthy_mu_avg = np.mean(ALL_healthy_mu, axis=0)
-# # ALL_healthy_mu_std = np.std(ALL_healthy_mu, axis=0)
-#
-# # # %% Plot the distance to healthy
-# #
-# # # Calculate distances
-# # healthy_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, healthy_mu)
-# # FSHD_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, FSHD_mu)
-# # DM_distance = uNM.calculate_distance_to_healthy(ALL_healthy_mu, DM_mu)
-# #
 components, _ = uGDI.get_top_eigenvectors(train_loader_healthy_noWeighting, all_angles, all_angles_no_ankle, num_vectors=16)
 healthy_svd_avg, FSHD_svd_avg, DM_svd_avg = uNM.get_NM_svd_values(components, loader_NM, val_loader_OpenCap, all_angles, all_angles_no_ankle)
 ALL_healthy_svd = uTraining.healthy_svd_values(components, train_loader_healthy, all_angles, all_angles_no_ankle)
-#
-# healthy_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, healthy_svd_avg)
-# FSHD_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, FSHD_svd_avg)
-# DM_distance_svd = uNM.calculate_distance_to_healthy(ALL_healthy_svd, DM_svd_avg)
-#
-# fig = uNM.plot_NM_vs_metric(healthy_distance, FSHD_distance, DM_distance, NM_file_path, metric="Deviation from Mean Unimpaired")
-# fig2 = uNM.plot_NM_vs_metric(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, metric="Deviation from Mean Unimpaired", method="SVD")
-# uNM.plot_NM_vs_metric(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, metric="Gait Speed", method="Gait Speed")
-# uNM.plot_NM_vs_metric(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, metric="TFT TUG", method="TFT")
-#
-# #save fig
-# fig.savefig("DMU_VAE.svg", format="svg", bbox_inches="tight")
-# fig2.savefig("DMU_SVD.svg", format="svg", bbox_inches="tight")
-#
-# uNM.plot_TFT_vs_distances(healthy_distance, FSHD_distance, DM_distance, NM_file_path, title="TFT Across Muscular Dystrophies")
-# # uNM.plot_TFT_vs_distances_nonLinear(healthy_distance, FSHD_distance, DM_distance, NM_file_path, title="TFT Across Muscular Dystrophies: Non-Linear")
-#
-# # uNM.plot_TFT_vs_distances(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, title="TFT Across Muscular Dystrophies: SVD")
-# # uNM.plot_TFT_vs_distances_nonLinear(healthy_distance_svd, FSHD_distance_svd, DM_distance_svd, NM_file_path, title="TFT Across Muscular Dystrophies: Non-Linear SVD")
-#
-# print()
-# print()
 #
 # # %% Plot the distance to healthy
 #
@@ -1167,21 +1049,6 @@ healthy_mus, FSHD_mus, DMU_mus = uNM.get_NM_mu_strides(
 # ALL_healthy_mu_ft = uTraining.healthy_mu_values(
 #     vae_final_FSHD, train_loader_healthy_noWeighting, device
 # )
-ALL_healthy_mu_ft = uTraining.get_mu_values(
-    vae_final_FSHD, train_loader_OpenCap_noWeighting, device
-)
-healthy_distance_avg_FSHD = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, healthy_mus)
-FSHD_distance_avg      = uNM.calculate_average_stride_distance_to_healthy(ALL_healthy_mu_ft, FSHD_mus)
-
-
-fig = uNM.plot_oneNM_vs_metric(
-    healthy_distance_avg_FSHD,
-    FSHD_distance_avg,
-    NM_file_path,
-    metric="Deviation from Mean Unimpaired",
-    tag="FSHD"
-)
-fig.savefig("DMU_VAE_fine_tuned_FSHD.svg", format="svg", bbox_inches="tight")
 #
 
 # %% Train SVMs for healthy vs fshd vs DM
@@ -1513,6 +1380,60 @@ print("Paired T-Test (MAE): Validation")
 df_melted_val, significance_val, stats_val = uSurgery.compute_paired_ttest_muLevel(surgical_val_mae, z_mae_val_x, "MAE",
                                         dataset_tag="Validation", n_comparisons=2, dispersion="SD",
                                         savepath="zTransistor_vs_surgical_muLevel_comparison_Validation.svg")
+
+# %% Surgical linear μ->μ baseline (no learned linear layers)
+linear_model = uSurgery.train_multivariate_linear_on_mu_means(
+    train_mu_pre_mean,
+    train_mu_post_mean,
+    fit_intercept=True,
+    ridge_lambda=0.0,
+)
+
+z_rmse_train_x_lin, z_mae_train_x_lin = uSurgery.eval_multivariate_linear_on_decoded_kinematics(
+    linear_model,
+    model,
+    train_mu_pre_mean,
+    train_x_post_mean,
+    device,
+    unnormalize=False,  # keep consistent with your existing decoded eval
+)
+z_rmse_val_x_lin, z_mae_val_x_lin = uSurgery.eval_multivariate_linear_on_decoded_kinematics(
+    linear_model,
+    model,
+    val_mu_pre_mean,
+    val_x_post_mean,
+    device,
+    unnormalize=False,
+)
+
+z_train_mean_mae_lin, z_train_se_mae_lin = mean_se(z_mae_train_x_lin)
+z_val_mean_mae_lin, z_val_se_mae_lin = mean_se(z_mae_val_x_lin)
+print("Train decoded MAE (mean over patients) [Linear]:", z_train_mean_mae_lin)
+print("Val decoded MAE (mean over patients) [Linear]:", z_val_mean_mae_lin)
+
+print()
+print("Paired T-Test (MAE): Training (Linear)")
+df_melted_train_lin, significance_train_lin, stats_train_lin = uSurgery.compute_paired_ttest_muLevel(
+    surgical_train_mae,
+    z_mae_train_x_lin,
+    "MAE",
+    dataset_tag="Training (Linear)",
+    n_comparisons=2,
+    dispersion="SD",
+    method_labels=("Average Effect \nof Surgery", "Linear \nPrediction"),
+)
+
+print("Paired T-Test (MAE): Validation (Linear)")
+df_melted_val_lin, significance_val_lin, stats_val_lin = uSurgery.compute_paired_ttest_muLevel(
+    surgical_val_mae,
+    z_mae_val_x_lin,
+    "MAE",
+    dataset_tag="Validation (Linear)",
+    n_comparisons=2,
+    dispersion="SD",
+    method_labels=("Average Effect \nof Surgery", "Linear \nPrediction"),
+    savepath="linear_zTransistor_vs_surgical_muLevel_comparison_Validation.svg",
+)
 
 # %% stroke longitudinal analysis
 # go through the OpenCap_stroke dataset and compute distances for each subject
@@ -1903,6 +1824,238 @@ if len(weekly_greedy_results) > 0:
         plt.tight_layout()
         plt.savefig("stroke_longitudinal_greedy_cumulative_weekly.svg", format="svg", dpi=300, bbox_inches="tight")
         plt.show()
+
+# %% Criekinge stroke train/val deltaDMU asymmetry (sagittal independent + 3-DOF)
+print("\n=== Criekinge stroke deltaDMU asymmetry (train / val) ===")
+
+
+def compute_batch_dmu(features_batched, vae_model, healthy_reference):
+    """Normalized DMU for each stride in features_batched (N, T, J)."""
+    with torch.no_grad():
+        vae_model.eval()
+        _, _, mu, _, _ = vae_model(features_batched.contiguous(), use_reparam=False)
+    mus = mu.detach().cpu().numpy()
+    return np.array(
+        [uTraining.get_normalized_mahalanobis_distance(mus[i], healthy_reference) for i in range(mus.shape[0])],
+        dtype=np.float64,
+    )
+
+
+def replace_joints_batch(base_features, joint_indices, norm_mean_traj):
+    """Clone batch and set listed joints to normative mean trajectory."""
+    out = base_features.clone()
+    for j in joint_indices:
+        out[:, :, j] = norm_mean_traj[:, j].unsqueeze(0).expand(out.shape[0], -1)
+    return out.contiguous()
+
+
+SAGITTAL_JOINTS_BY_SIDE = {
+    "paretic": {
+        "hip": "hip_flexion_ips",
+        "knee": "knee_angle_ips",
+        "ankle": "ankle_angle_ips",
+    },
+    "non_paretic": {
+        "hip": "hip_flexion_contra",
+        "knee": "knee_angle_contra",
+        "ankle": "ankle_angle_contra",
+    },
+}
+
+
+def compute_criekinge_stroke_delta_dmu_rows(stroke_dataset, split_name, encode_batch_size=64):
+    features_np = stroke_dataset.features
+    metadata = stroke_dataset.metadata.reset_index(drop=True)
+    n_strides = len(features_np)
+
+    stride_rows = []
+    scenario_builders = []
+    for side, joint_map in SAGITTAL_JOINTS_BY_SIDE.items():
+        for joint_label, joint_name in joint_map.items():
+            j_idx = all_angles.index(joint_name)
+            col = f"delta_{side}_{joint_label}"
+            scenario_builders.append((col, [j_idx]))
+        dof3_indices = [all_angles.index(joint_map[k]) for k in ("hip", "knee", "ankle")]
+        scenario_builders.append((f"delta_{side}_3dof", dof3_indices))
+
+    for start in range(0, n_strides, encode_batch_size):
+        end = min(start + encode_batch_size, n_strides)
+        batch = torch.tensor(
+            features_np[start:end], dtype=torch.float32, device=device
+        ).contiguous()
+        baseline_dmu = compute_batch_dmu(batch, model, healthy_mus_longitudinal)
+
+        scenario_delta = {}
+        for col_name, joint_indices in scenario_builders:
+            replaced = replace_joints_batch(batch, joint_indices, healthy_mean_trajectory)
+            new_dmu = compute_batch_dmu(replaced, model, healthy_mus_longitudinal)
+            scenario_delta[col_name] = baseline_dmu - new_dmu
+
+        for local_i in range(end - start):
+            global_i = start + local_i
+            row = {
+                "patient_id": metadata.loc[global_i, "patientId"],
+                "split": split_name,
+                "stride_index": global_i,
+                "baseline_dmu": float(baseline_dmu[local_i]),
+            }
+            for col_name in scenario_delta:
+                row[col_name] = float(scenario_delta[col_name][local_i])
+            stride_rows.append(row)
+
+    stride_df = pd.DataFrame(stride_rows)
+    value_cols = ["baseline_dmu"] + [col for col, _ in scenario_builders]
+    patient_df = (
+        stride_df.groupby(["patient_id", "split"], as_index=False)[value_cols]
+        .mean()
+        .sort_values(["split", "patient_id"])
+        .reset_index(drop=True)
+    )
+    return patient_df, stride_df
+
+
+stroke_delta_patient_parts = []
+stroke_delta_stride_parts = []
+for split_name, stroke_dataset in (
+    ("train", train_loader_stroke.dataset),
+    ("val", val_loader_stroke.dataset),
+):
+    print(f"Computing independent sagittal deltaDMU for Criekinge stroke ({split_name})...")
+    p_df, s_df = compute_criekinge_stroke_delta_dmu_rows(stroke_dataset, split_name)
+    stroke_delta_patient_parts.append(p_df)
+    stroke_delta_stride_parts.append(s_df)
+    print(f"  Participants: {len(p_df)}, strides: {len(s_df)}")
+
+stroke_delta_patient_df = pd.concat(stroke_delta_patient_parts, ignore_index=True)
+stroke_delta_stride_df = pd.concat(stroke_delta_stride_parts, ignore_index=True)
+stroke_delta_patient_df.to_csv("stroke_delta_dmu_patient_level.csv", index=False)
+stroke_delta_stride_df.to_csv("stroke_delta_dmu_stride_level.csv", index=False)
+print(f"Saved stroke_delta_dmu_patient_level.csv ({len(stroke_delta_patient_df)} rows)")
+
+
+def patient_df_to_joint_long(patient_subset):
+    """Long format for AnovaRM: one row per participant x side x joint (independent replacements)."""
+    records = []
+    for _, row in patient_subset.iterrows():
+        for side in ("paretic", "non_paretic"):
+            for joint in ("hip", "knee", "ankle"):
+                records.append(
+                    {
+                        "patient_id": row["patient_id"],
+                        "side": "paretic" if side == "paretic" else "non_paretic",
+                        "joint": joint,
+                        "delta_dmu": row[f"delta_{side}_{joint}"],
+                    }
+                )
+    return pd.DataFrame(records)
+
+
+stats_summary_rows = []
+
+for split_label in ("train", "val"):
+    subset = stroke_delta_patient_df[stroke_delta_patient_df["split"] == split_label].copy()
+    n_participants = len(subset)
+    print(f"\n--- Split: {split_label} (n={n_participants}) ---")
+
+    # Paired t-test: paretic vs non-paretic 3-DOF deltaDMU
+    if n_participants < 2:
+        print("  Paired t-test (3-DOF): skipped (insufficient participants).")
+    else:
+        paretic_3 = subset["delta_paretic_3dof"].to_numpy(dtype=float)
+        non_paretic_3 = subset["delta_non_paretic_3dof"].to_numpy(dtype=float)
+        t_stat, p_val = ttest_rel(paretic_3, non_paretic_3)
+        mean_diff = float(np.mean(paretic_3 - non_paretic_3))
+        print(
+            f"  Paired t-test (3-DOF deltaDMU): "
+            f"paretic mean={paretic_3.mean():.4f}, non-paretic mean={non_paretic_3.mean():.4f}, "
+            f"mean paired diff (paretic - non-paretic)={mean_diff:+.4f}, t={t_stat:.4f}, p={p_val:.4g}"
+        )
+        stats_summary_rows.append(
+            {
+                "split": split_label,
+                "test": "paired_ttest_3dof",
+                "n": n_participants,
+                "statistic": float(t_stat),
+                "p_value": float(p_val),
+                "mean_paretic_3dof": float(paretic_3.mean()),
+                "mean_non_paretic_3dof": float(non_paretic_3.mean()),
+                "mean_paired_diff_paretic_minus_non_paretic": mean_diff,
+            }
+        )
+
+    long_joint_df = patient_df_to_joint_long(subset)
+    print(f"\n  Mean independent deltaDMU by side and joint ({split_label}):")
+    mean_table = (
+        long_joint_df.groupby(["side", "joint"])["delta_dmu"]
+        .agg(mean="mean", std="std", count="count")
+        .reset_index()
+    )
+    print(mean_table.to_string(index=False))
+
+    if n_participants < 2:
+        print("  Repeated-measures ANOVA: skipped (insufficient participants).")
+        continue
+
+    try:
+        rm_model = AnovaRM(long_joint_df, depvar="delta_dmu", subject="patient_id", within=["side", "joint"])
+        rm_results = rm_model.fit()
+        print(f"\n  Repeated-measures ANOVA (independent joints, {split_label}):")
+        print(rm_results.anova_table.to_string())
+        for effect_name, row in rm_results.anova_table.iterrows():
+            stats_summary_rows.append(
+                {
+                    "split": split_label,
+                    "test": "AnovaRM_independent_joints",
+                    "effect": str(effect_name),
+                    "n": n_participants,
+                    "statistic": float(row["F Value"]) if "F Value" in row.index else np.nan,
+                    "p_value": float(row["Pr > F"]) if "Pr > F" in row.index else np.nan,
+                }
+            )
+    except Exception as exc:
+        print(f"  Repeated-measures ANOVA failed for {split_label}: {exc}")
+
+if stats_summary_rows:
+    pd.DataFrame(stats_summary_rows).to_csv("stroke_delta_dmu_stats_by_split.csv", index=False)
+    print("\nSaved stroke_delta_dmu_stats_by_split.csv")
+
+
+def plot_3dof_paretic_vs_nonparetic_by_split(patient_df, savepath):
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5), sharey=True)
+    side_x = {"paretic": 0, "non_paretic": 1}
+    side_labels = ["Paretic", "Non-paretic"]
+
+    for ax, split_label in zip(axes, ("train", "val")):
+        subset = patient_df[patient_df["split"] == split_label]
+        for _, row in subset.iterrows():
+            y0, y1 = row["delta_paretic_3dof"], row["delta_non_paretic_3dof"]
+            ax.plot([side_x["paretic"], side_x["non_paretic"]], [y0, y1], color="0.75", linewidth=1, zorder=1)
+            ax.scatter(side_x["paretic"], y0, color="C3", s=28, alpha=0.85, zorder=2)
+            ax.scatter(side_x["non_paretic"], y1, color="C0", s=28, alpha=0.85, zorder=2)
+
+        if len(subset) > 0:
+            means = [subset["delta_paretic_3dof"].mean(), subset["delta_non_paretic_3dof"].mean()]
+            stds = [subset["delta_paretic_3dof"].std(), subset["delta_non_paretic_3dof"].std()]
+            for xi, m, s in zip([0, 1], means, stds):
+                ax.plot([xi, xi], [m - s, m + s], color="black", linewidth=2, zorder=3)
+                ax.plot([-0.12, 0.12], [m, m], color="black", linewidth=2, zorder=3)
+
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(side_labels)
+        ax.set_title(f"{split_label.capitalize()} (n={len(subset)})")
+        sns.despine(ax=ax, trim=True)
+
+    axes[0].set_ylabel("ΔDMU (3-DOF sagittal replacement)")
+    fig.suptitle("Criekinge stroke: 3-DOF deltaDMU by limb", fontsize=12, y=1.02)
+    plt.tight_layout()
+    fig.savefig(savepath, format="svg", dpi=300, bbox_inches="tight")
+    plt.show()
+
+
+plot_3dof_paretic_vs_nonparetic_by_split(
+    stroke_delta_patient_df,
+    "stroke_delta_dmu_3dof_paretic_vs_nonparetic_by_split.svg",
+)
 
 # %% age sanity check for DMU
 # get all the mus for the health val loader no opencap

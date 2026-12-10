@@ -151,7 +151,127 @@ def compute_rmse(data_loader, surgical_effect):
     return rmse_dict, mae_dict  # Return dictionary of RMSE values per patient
 
 
-def predict_reconstruction(zTransistor, zOptim, vae, pre_avg_data, post_avg_data, device, numJoints, time_steps, epochs, verbose=False):
+def apply_surgical_effect_to_patient_means(surgical_effect, pre_avg_data, post_avg_data):
+    """
+    Apply average surgical effect to patient-mean pre kinematics and compare
+    against patient-mean post kinematics.
+
+    Returns:
+      rmse_dict, mae_dict : dict[patient_id] -> float
+    """
+    rmse_dict, mae_dict = {}, {}
+    pids = sorted(set(pre_avg_data.keys()) & set(post_avg_data.keys()))
+
+    for pid in pids:
+        pre_avg = pre_avg_data[pid]
+        post_avg = post_avg_data[pid]
+        predicted_post = pre_avg + surgical_effect
+
+        valid_mask = (predicted_post.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)
+        pred_m = predicted_post[:, valid_mask]
+        true_m = post_avg[:, valid_mask]
+
+        if true_m.numel() == 0:
+            continue
+
+        mse = torch.mean((pred_m - true_m) ** 2)
+        rmse_dict[pid] = torch.sqrt(mse + 1e-8).item()
+        mae_dict[pid] = torch.mean(torch.abs(pred_m - true_m)).item()
+
+    return rmse_dict, mae_dict
+
+
+def _as_joint_weight_tensor(joint_weights, n_joints, device, dtype=torch.float32):
+    """
+    Convert optional joint weights to a (J,) tensor on device.
+    Accepts None, list/tuple/np.ndarray/torch.Tensor of length n_joints.
+    """
+    if joint_weights is None:
+        return None
+    w = torch.as_tensor(joint_weights, device=device, dtype=dtype).flatten()
+    if w.numel() != n_joints:
+        raise ValueError(f"joint_weights length {w.numel()} != n_joints {n_joints}")
+    if torch.any(w < 0):
+        raise ValueError("joint_weights must be non-negative")
+    return w
+
+
+def build_joint_weights(full_joint_names, weights_by_name=None, default_weight=0.0):
+    """
+    Build a length-J weight vector aligned to the VAE joint list (e.g. all_angles).
+
+    full_joint_names : list[str] length J (VAE feature names)
+    weights_by_name  : dict[str, float] for joints to emphasize; others get default_weight
+    default_weight   : fill value for unspecified joints (0 keeps them out of recon loss)
+    """
+    w = np.full(len(full_joint_names), float(default_weight), dtype=np.float32)
+    if weights_by_name:
+        name_to_idx = {n: i for i, n in enumerate(full_joint_names)}
+        for name, val in weights_by_name.items():
+            if name not in name_to_idx:
+                raise KeyError(f"Joint '{name}' not in full_joint_names")
+            w[name_to_idx[name]] = float(val)
+    return w
+
+
+def weighted_kinematic_loss(pred, target, joint_weights=None, valid_mask=None, loss_type="mae"):
+    """
+    Joint-weighted kinematic reconstruction loss.
+
+    pred/target : (T, J)
+    joint_weights : None or (J,)  — if None, uniform weights
+    valid_mask : None or (J,) bool — inactive joints excluded
+    loss_type : "mae" or "mse"
+    """
+    if pred.shape != target.shape:
+        raise ValueError(f"pred/target shape mismatch: {pred.shape} vs {target.shape}")
+
+    n_joints = pred.shape[-1]
+    if valid_mask is None:
+        valid_mask = torch.ones(n_joints, dtype=torch.bool, device=pred.device)
+    else:
+        valid_mask = valid_mask.to(device=pred.device, dtype=torch.bool)
+
+    w = _as_joint_weight_tensor(joint_weights, n_joints, pred.device, pred.dtype)
+    if w is None:
+        w = torch.ones(n_joints, device=pred.device, dtype=pred.dtype)
+
+    w = w * valid_mask.to(dtype=pred.dtype)
+    w_sum = w.sum()
+    if w_sum <= 0:
+        raise ValueError("No valid joints with positive weight for reconstruction loss.")
+
+    # per-joint error averaged over time, then weighted over joints
+    if loss_type.lower() == "mae":
+        per_joint = torch.mean(torch.abs(pred - target), dim=0)  # (J,)
+    elif loss_type.lower() == "mse":
+        per_joint = torch.mean((pred - target) ** 2, dim=0)  # (J,)
+    else:
+        raise ValueError("loss_type must be 'mae' or 'mse'")
+
+    return torch.sum(w * per_joint) / w_sum
+
+
+def predict_reconstruction(
+    zTransistor,
+    zOptim,
+    vae,
+    pre_avg_data,
+    post_avg_data,
+    device,
+    numJoints,
+    time_steps,
+    epochs,
+    verbose=False,
+    joint_weights=None,
+    loss_type="mae",
+):
+    """
+    Train zTransistor with decoded kinematic reconstruction loss.
+
+    joint_weights : optional length-J weights aligned with kinematics feature dim.
+                    None -> uniform weighting (previous behavior).
+    """
     vae.eval()
     zTransistor.train()
 
@@ -171,24 +291,19 @@ def predict_reconstruction(zTransistor, zOptim, vae, pre_avg_data, post_avg_data
                 zTransistor.zero_grad()
                 mu_prime = zTransistor(mu_pre)  # Predict post-latent space from pre-latent space
 
-                # Reparameterize mu_prime to get z_prime
-                # z_prime = vae.reparameterization(mu_prime, log_var_pre)  # Reparameterize to get z_prime
-
                 # Decode z_prime to get the reconstructed post data
                 xPrime_recon = vae.decoder(mu_prime)
                 xPrime_recon = xPrime_recon.view(pre_avg.shape[0], pre_avg.shape[1])  # Ensure correct shape
                 xPrime_recon = xPrime_recon * vae.normalize_std + vae.normalize_mean  # Unnormalize the data
 
-
                 valid_mask = (pre_avg.abs().sum(dim=0) > 0) | (post_avg.abs().sum(dim=0) > 0)  # Shape: (numJoints,)
-                xPrime_recon_masked = xPrime_recon[:, valid_mask]  # Apply mask to xPrime_recon
-                post_avg_masked = post_avg[:, valid_mask]  # Apply mask to post_avg
-
-                # Compute loss in latent space (direct comparison between xPrime_recon and post_avg)
-                # loss_mse = F.mse_loss(xPrime_recon_masked, post_avg_masked)  # No need to add batch dimension for post_avg
-                # z_loss = torch.sqrt(loss_mse + 1e-8)  # Stability in sqrt
-                loss_mae = F.l1_loss(xPrime_recon_masked, post_avg_masked)  # MAE loss
-                z_loss = loss_mae + 1e-8
+                z_loss = weighted_kinematic_loss(
+                    xPrime_recon,
+                    post_avg,
+                    joint_weights=joint_weights,
+                    valid_mask=valid_mask,
+                    loss_type=loss_type,
+                ) + 1e-8
 
                 # Backpropagation
                 z_loss.backward()
@@ -666,31 +781,87 @@ def train_ztransistor_on_mu_means(
     mu_post_mean,
     device,
     epochs=200,
-    verbose=False
+    verbose=False,
+    vae=None,
+    x_post_mean=None,
+    joint_weights=None,
+    loss_type="mae",
+    unnormalize=False,
 ):
     """
     Train zTransistor to map patient mean μ_pre -> patient mean μ_post.
-    Loss is in latent space (MSE by default).
+
+    Default: latent-space MSE (mu_pred vs mu_post).
+
+    Optional reconstruction mode (requires vae + x_post_mean):
+      decode(mu_pred) vs patient-mean post kinematics, with optional joint_weights.
+      joint_weights: None (uniform) or length-J array aligned with kinematics dims.
     """
+    use_recon = (vae is not None) or (x_post_mean is not None) or (joint_weights is not None)
+    if use_recon and (vae is None or x_post_mean is None):
+        raise ValueError(
+            "Reconstruction training requires both vae and x_post_mean "
+            "(joint_weights is optional)."
+        )
+
     zTransistor.train()
+    if use_recon:
+        vae.eval()
 
     # ensure same patient set
-    pids = sorted(set(mu_pre_mean.keys()) & set(mu_post_mean.keys()))
+    if use_recon:
+        pids = sorted(set(mu_pre_mean.keys()) & set(x_post_mean.keys()))
+    else:
+        pids = sorted(set(mu_pre_mean.keys()) & set(mu_post_mean.keys()))
     if len(pids) == 0:
-        raise ValueError("No patients with both pre and post μ means.")
+        raise ValueError("No patients with both pre and post targets for zTransistor training.")
 
     for ep in range(epochs):
         total = 0.0
         n = 0
 
         for pid in pids:
-            mu_pre  = mu_pre_mean[pid].to(device).unsqueeze(0)   # (1, z)
-            mu_post = mu_post_mean[pid].to(device).unsqueeze(0)  # (1, z)
+            mu_pre = mu_pre_mean[pid].to(device).unsqueeze(0)  # (1, z)
 
             zOptim.zero_grad()
             mu_pred = zTransistor(mu_pre)
 
-            loss = F.mse_loss(mu_pred, mu_post)  # latent mean->mean
+            if use_recon:
+                x_hat = vae.decoder(mu_pred)
+                x_true = x_post_mean[pid].to(device)
+                # Decoder is full VAE dimensionality; reshape from flat (B, T*J_vae)
+                if x_hat.dim() == 2:
+                    T = x_true.shape[0]
+                    if x_hat.shape[-1] % T != 0:
+                        raise ValueError(
+                            f"Cannot reshape decoder output {tuple(x_hat.shape)} with T={T}"
+                        )
+                    J_vae = x_hat.shape[-1] // T
+                    x_hat = x_hat.view(1, T, J_vae)
+                x_hat = x_hat.squeeze(0)  # (T, J_vae)
+
+                if x_hat.shape != x_true.shape:
+                    raise ValueError(
+                        f"Decoded kinematics shape {tuple(x_hat.shape)} != "
+                        f"x_post_mean shape {tuple(x_true.shape)}. "
+                        f"Use the full VAE joint set (e.g. all_angles) for surgery loaders."
+                    )
+
+                if unnormalize:
+                    x_hat = x_hat * vae.normalize_std + vae.normalize_mean
+
+                valid_mask = (x_hat.abs().sum(dim=0) > 0) | (x_true.abs().sum(dim=0) > 0)
+                loss = weighted_kinematic_loss(
+                    x_hat,
+                    x_true,
+                    joint_weights=joint_weights,
+                    valid_mask=valid_mask,
+                    loss_type=loss_type,
+                )
+            else:
+                mu_post = mu_post_mean[pid].to(device).unsqueeze(0)  # (1, z)
+                loss = F.mse_loss(mu_pred, mu_post)  # latent mean->mean
+
             loss.backward()
             zOptim.step()
 
@@ -698,9 +869,201 @@ def train_ztransistor_on_mu_means(
             n += 1
 
         if verbose and ((ep + 1) % 10 == 0 or ep == 0):
-            print(f"Epoch {ep+1:03d} | mean latent MSE: {total / max(n,1):.6f}")
+            tag = "recon" if use_recon else "latent MSE"
+            print(f"Epoch {ep+1:03d} | mean {tag}: {total / max(n,1):.6f}")
 
     return zTransistor
+
+
+def _stack_patient_cloud(values, device=None, dtype=torch.float32):
+    if torch.is_tensor(values):
+        out = values.to(dtype=dtype)
+    else:
+        out = torch.stack(
+            [v if torch.is_tensor(v) else torch.as_tensor(v, dtype=dtype) for v in values],
+            dim=0,
+        ).to(dtype=dtype)
+    if device is not None:
+        out = out.to(device)
+    return out
+
+
+def collect_hoa_stride_clouds(data_loader, vae, device, hoa_prefix="HOA"):
+    """
+    Encode every HOA stride. Returns stacked tensors per patient:
+      mu_pre, mu_post, x_pre, x_post : dict[pid] -> (N, z) or (N, T, J)
+    """
+    vae.eval()
+    pre_mu, post_mu = defaultdict(list), defaultdict(list)
+    pre_x, post_x = defaultdict(list), defaultdict(list)
+    with torch.no_grad():
+        for batch in data_loader:
+            x = batch["features"].float().to(device)
+            _, _, mu, _, _ = vae(x, use_reparam=False)
+            for i, meta in enumerate(batch["metadata"]):
+                pid = str(meta["patientId"])
+                if not pid.startswith(hoa_prefix):
+                    continue
+                state = str(meta["prepost"])
+                if state == "pre":
+                    pre_mu[pid].append(mu[i].detach().cpu())
+                    pre_x[pid].append(x[i].detach().cpu())
+                elif state == "post":
+                    post_mu[pid].append(mu[i].detach().cpu())
+                    post_x[pid].append(x[i].detach().cpu())
+
+    def _stack(store):
+        return {pid: torch.stack(rows, dim=0) for pid, rows in store.items() if rows}
+
+    return _stack(pre_mu), _stack(post_mu), _stack(pre_x), _stack(post_x)
+
+
+def nearest_post_recon_loss(x_hat, x_post, joint_indices=None):
+    """
+    One-way Chamfer MAE: for each predicted stride, MAE to the nearest post stride.
+    x_hat, x_post : (N_pre, T, J), (N_post, T, J)
+    """
+    if joint_indices is not None:
+        idx = torch.as_tensor(joint_indices, device=x_hat.device, dtype=torch.long)
+        x_hat = x_hat.index_select(-1, idx)
+        x_post = x_post.index_select(-1, idx)
+    dist = torch.mean(torch.abs(x_hat.unsqueeze(1) - x_post.unsqueeze(0)), dim=(2, 3))
+    return dist.min(dim=1).values.mean()
+
+
+def train_ztransistor_on_stride_clouds(
+    zTransistor,
+    zOptim,
+    vae,
+    mu_pre_all,
+    x_post_all,
+    device,
+    epochs=64,
+    joint_indices=None,
+    unnormalize=True,
+    verbose=False,
+):
+    """
+    Train zTransistor so decode(f(μ_pre)) matches each patient's post kinematic cloud.
+
+    For every pre-stride μ of a patient, predict μ', decode, and take MAE to the
+    nearest actual post stride (same score as the exploratory cloud evaluation).
+    The VAE is frozen. Assignment to the nearest post stride is the min over the
+    cloud; gradients flow only through the predicted kinematics.
+    """
+    vae.eval()
+    for param in vae.parameters():
+        param.requires_grad = False
+    zTransistor.train()
+
+    pids = sorted(set(mu_pre_all.keys()) & set(x_post_all.keys()))
+    pids = [pid for pid in pids if len(mu_pre_all[pid]) > 0 and len(x_post_all[pid]) > 0]
+    if not pids:
+        raise ValueError("No patients with both pre μ and post kinematics for cloud training.")
+
+    for ep in range(epochs):
+        order = np.random.permutation(len(pids))
+        total = 0.0
+        n = 0
+        for idx in order:
+            pid = pids[idx]
+            mu_pre = _stack_patient_cloud(mu_pre_all[pid], device=device)
+            x_post = _stack_patient_cloud(x_post_all[pid], device=device)
+            if mu_pre.ndim == 1:
+                mu_pre = mu_pre.unsqueeze(0)
+            if x_post.ndim == 2:
+                x_post = x_post.unsqueeze(0)
+
+            zOptim.zero_grad()
+            mu_pred = zTransistor(mu_pre)
+            x_hat = vae.decoder(mu_pred)
+            t_steps, n_joints = x_post.shape[1], x_post.shape[2]
+            if x_hat.dim() == 2:
+                x_hat = x_hat.view(mu_pre.shape[0], t_steps, n_joints)
+            if unnormalize:
+                x_hat = x_hat * vae.normalize_std.to(x_hat.device) + vae.normalize_mean.to(x_hat.device)
+            loss = nearest_post_recon_loss(x_hat, x_post, joint_indices=joint_indices)
+            if not torch.is_tensor(loss) or not loss.requires_grad:
+                raise RuntimeError(
+                    "Cloud zTransistor training needs a differentiable decoder. "
+                    "Each encoder (GaitEncoder, PCA, ablations) must train its own "
+                    "zTransistor in that model's latent space."
+                )
+            loss.backward()
+            zOptim.step()
+            total += float(loss.item())
+            n += 1
+
+        if verbose and ((ep + 1) % 10 == 0 or ep == 0):
+            print(f"Epoch {ep + 1:03d} | mean nearest-post recon MAE: {total / max(n, 1):.6f}")
+
+    return zTransistor
+
+
+def train_multivariate_linear_on_mu_means(
+    mu_pre_mean,
+    mu_post_mean,
+    fit_intercept=True,
+    ridge_lambda=0.0,
+    dtype=np.float64,
+):
+    """
+    Train a multivariate linear model (least squares / optional ridge) to map
+    patient mean latent μ_pre -> patient mean latent μ_post.
+
+    Returns a simple model dict with parameters (no torch nn modules).
+      μ_post ≈ μ_pre @ A + b
+    where:
+      A: (z, z)
+      b: (z,)
+    """
+    # ensure same patient set
+    pids = sorted(set(mu_pre_mean.keys()) & set(mu_post_mean.keys()))
+    if len(pids) == 0:
+        raise ValueError("No patients with both pre and post μ means.")
+
+    # stack into X (N,z) and Y (N,z)
+    # note: values are expected shape (z,) each
+    X = np.stack([mu_pre_mean[pid].detach().cpu().numpy() for pid in pids], axis=0).astype(dtype)
+    Y = np.stack([mu_post_mean[pid].detach().cpu().numpy() for pid in pids], axis=0).astype(dtype)
+
+    N, z = X.shape
+    if Y.shape != (N, z):
+        raise ValueError(f"Expected Y shape (N,z)=({N},{z}), got {Y.shape}")
+
+    if fit_intercept:
+        X_aug = np.concatenate([X, np.ones((N, 1), dtype=dtype)], axis=1)  # (N, z+1)
+    else:
+        X_aug = X
+
+    # Solve: X_aug @ B = Y, where B: (z (+1), z)
+    if ridge_lambda and ridge_lambda > 0:
+        # Ridge regression: minimize ||X_aug B - Y||^2 + λ||B||^2
+        # Do not regularize intercept term (last row) if it exists.
+        Bt_rows = X_aug.shape[1]  # z (+1)
+        I = np.eye(Bt_rows, dtype=dtype)
+        if fit_intercept:
+            I[-1, -1] = 0.0
+        lhs = X_aug.T @ X_aug + ridge_lambda * I
+        rhs = X_aug.T @ Y
+        B = np.linalg.solve(lhs, rhs)
+    else:
+        B, *_ = np.linalg.lstsq(X_aug, Y, rcond=None)
+
+    # Extract A and b
+    if fit_intercept:
+        A = B[:z, :]            # (z, z)
+        b = B[z, :]             # (z,)
+    else:
+        A = B[:z, :]
+        b = np.zeros((z,), dtype=dtype)
+
+    return {
+        "A": A.astype(np.float32),
+        "b": b.astype(np.float32),
+        "fit_intercept": bool(fit_intercept),
+        "pids_train": pids,
+    }
 
 def eval_ztransistor_latent(zTransistor, mu_pre_mean, mu_post_mean, device):
     zTransistor.eval()
@@ -744,6 +1107,35 @@ def compute_surgical_x_means(data_loader, device, hoa_prefix="HOA"):
         x_pre_mean[pid]  = torch.stack(pre_x[pid],  dim=0).mean(dim=0)  # (T,J)
         x_post_mean[pid] = torch.stack(post_x[pid], dim=0).mean(dim=0)  # (T,J)
     return x_pre_mean, x_post_mean
+
+def _reshape_decoder_output(x_hat, x_true):
+    """Reshape decoder output to (T, J_vae) and validate against x_true."""
+    if x_hat.dim() == 2:
+        T = x_true.shape[0]
+        if x_hat.shape[-1] % T != 0:
+            raise ValueError(
+                f"Cannot reshape decoder output {tuple(x_hat.shape)} with T={T}"
+            )
+        J_vae = x_hat.shape[-1] // T
+        x_hat = x_hat.view(1, T, J_vae)
+    x_hat = x_hat.squeeze(0)
+    if x_hat.shape != x_true.shape:
+        raise ValueError(
+            f"Decoded kinematics shape {tuple(x_hat.shape)} != "
+            f"x_post_mean shape {tuple(x_true.shape)}. "
+            f"Use the full VAE joint set (e.g. all_angles) for surgery loaders."
+        )
+    return x_hat
+
+
+def _metric_joint_mask(n_joints, joint_indices=None, device=None):
+    if joint_indices is None:
+        return torch.ones(n_joints, dtype=torch.bool, device=device)
+    mask = torch.zeros(n_joints, dtype=torch.bool, device=device)
+    idx = torch.as_tensor(joint_indices, device=device, dtype=torch.long)
+    mask[idx] = True
+    return mask
+
 
 def eval_ztransistor_decoded(
     zTransistor, vae,
@@ -793,6 +1185,53 @@ def eval_ztransistor_decoded(
 
     return rmse_dict, mae_dict
 
+def eval_multivariate_linear_on_decoded_kinematics(
+    linear_model,
+    vae,
+    mu_pre_mean,
+    x_post_mean,  # dict pid -> (T,J) normalized OR unnormalized, but be consistent
+    device,
+    unnormalize=True,
+    joint_indices=None,
+):
+    """
+    Apply a trained multivariate linear μ_pre -> μ_post model, decode with the VAE,
+    and compare decoded kinematics to mean post kinematics per patient (same logic
+    as `eval_ztransistor_decoded`).
+    """
+    vae.eval()
+
+    A_t = torch.tensor(linear_model["A"], device=device, dtype=torch.float32)  # (z,z)
+    b_t = torch.tensor(linear_model["b"], device=device, dtype=torch.float32)  # (z,)
+
+    pids = sorted(set(mu_pre_mean.keys()) & set(x_post_mean.keys()))
+    rmse_dict, mae_dict = {}, {}
+
+    with torch.no_grad():
+        for pid in pids:
+            mu_pre = mu_pre_mean[pid].to(device=device, dtype=torch.float32).unsqueeze(0)  # (1,z)
+            mu_pred = mu_pre @ A_t + b_t  # (1,z)
+
+            x_true = x_post_mean[pid].to(device=device, dtype=torch.float32)  # (T,J)
+            x_hat = _reshape_decoder_output(vae.decoder(mu_pred), x_true)
+
+            if unnormalize:
+                # IMPORTANT: only do this if x_true is also unnormalized.
+                x_hat = x_hat * vae.normalize_std + vae.normalize_mean
+
+            eval_mask = _metric_joint_mask(x_hat.shape[-1], joint_indices, device=x_hat.device)
+            valid_mask = ((x_hat.abs().sum(dim=0) > 0) | (x_true.abs().sum(dim=0) > 0)) & eval_mask
+            x_hat_m = x_hat[:, valid_mask]
+            x_true_m = x_true[:, valid_mask]
+
+            mse = torch.mean((x_hat_m - x_true_m) ** 2)
+            rmse = torch.sqrt(mse + 1e-8).item()
+            mae = torch.mean(torch.abs(x_hat_m - x_true_m)).item()
+
+            rmse_dict[pid] = rmse
+            mae_dict[pid] = mae
+
+    return rmse_dict, mae_dict
 
 def compute_paired_ttest_muLevel(
     surgical_metric_dict,

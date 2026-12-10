@@ -264,7 +264,7 @@ def train_vae_save_best_2head(vae, optimizer, train_loader, val_loader, device,
     return train_losses, val_losses, loss_dict
 
 
-def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1, use_class_loss=False, class_mapping=None, early_stop=False):
+def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, numJoints, time_steps, num_epochs, scale_cache, save_path, delta=1, use_class_loss=False, class_mapping=None, early_stop=False, learning_rate=1e-3):
     for param in vae.parameters():
         param.requires_grad = False
 
@@ -277,7 +277,7 @@ def fine_tune_vae_save_best(vae, classifier, train_loader, val_loader, device, n
             param.requires_grad = True
 
     trainable_params = list(classifier.parameters()) + [p for p in vae.parameters() if p.requires_grad]
-    optimizer = torch.optim.Adam(trainable_params, lr=1e-3, weight_decay=1e-6)
+    optimizer = torch.optim.Adam(trainable_params, lr=learning_rate, weight_decay=1e-6)
 
     best_val_loss = np.inf
     train_losses = []
