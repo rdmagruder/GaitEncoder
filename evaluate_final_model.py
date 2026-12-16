@@ -4,7 +4,9 @@ Evaluate the trained final VAE: per-participant reconstruction MAE.
 Translations are reported in cm, joint angles in degrees. For each participant the
 error is averaged across strides, timepoints, and laterality (ips+contra) first;
 then mean +/- std and median [Q1, Q3] are computed across participants for the
-All / Unimpaired / Impaired cohorts. Results are printed and saved to Excel.
+All / Unimpaired / Impaired cohorts. Added OpenCap myotonic dystrophy and FSHD
+visits are included with the original cohorts; they fall in All and Impaired.
+Results are printed and saved to Excel.
 """
 from collections import defaultdict
 
@@ -16,6 +18,7 @@ import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils"))
 
 from train_final_model import (
+    DATA_ROOT,
     OUT_DIR,
     all_angles,
     all_datasets,
@@ -128,7 +131,13 @@ def accumulate_errors(model, device):
     trans_idx = np.array(sorted(TRANSLATION_CHANNELS))
 
     model.eval()
-    for dataset_path in all_datasets:
+    # Added disease visits join the original cohorts. They are impaired, so they
+    # enter All and Impaired and stay out of Unimpaired.
+    reconstruction_datasets = list(all_datasets) + [
+        os.path.join(DATA_ROOT, "OpenCap_NMD_DM"),
+        os.path.join(DATA_ROOT, "OpenCap_NMD_FSHD"),
+    ]
+    for dataset_path in reconstruction_datasets:
         dataset_name = dataset_path.replace("\\", "/").rstrip("/").split("/")[-1]
         loader = makeDataset_no_split(dataset_path, analysis_angles, batch_size=batch_size)
 

@@ -947,9 +947,9 @@ def train_ztransistor_on_stride_clouds(
     Train zTransistor so decode(f(μ_pre)) matches each patient's post kinematic cloud.
 
     For every pre-stride μ of a patient, predict μ', decode, and take MAE to the
-    nearest actual post stride (same score as the exploratory cloud evaluation).
-    The VAE is frozen. Assignment to the nearest post stride is the min over the
-    cloud; gradients flow only through the predicted kinematics.
+    nearest actual post stride (same score as the stride-level personalization
+    evaluation). The VAE is frozen. Assignment to the nearest post stride is the
+    min over the cloud; gradients flow only through the predicted kinematics.
     """
     vae.eval()
     for param in vae.parameters():

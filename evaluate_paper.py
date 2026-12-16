@@ -13,12 +13,12 @@ ways requested for the revision:
 * Parkinson's regressions are linear mixed models with a random intercept for
   subject, so on- and off-medication visits are repeated measures from the same
   person. Leave-one-subject-out holds out both medication states together.
-* Hip arthroplasty personalization is a multivariate linear map from mean pre μ
-  to mean post μ, fit on training participants with Ledoit-Wolf shrinkage of the
-  joint pre/post covariance. The MLP zTransistor is supplemental. An exploratory
-  stride-level analysis scores each predicted post stride by MAE to the nearest
-  actual post stride, using a zTransistor trained on that cloud loss. The
-  validation test is not pooled into the NM or PD FDR families.
+* Hip arthroplasty personalization scores each predicted post stride by MAE to
+  the nearest actual post stride. The predictor is an MLP zTransistor trained
+  on that nearest-post reconstruction loss. An exploratory linear mixed model
+  maps pre μ to post μ with a subject random intercept and a slope on mean pre
+  μ, using nearest-post assignment. The validation test is not pooled into the
+  NM or PD FDR families.
 
 Supplemental 16-dimensional models are reported on the same tasks and are not
 entered into the FDR correction:
@@ -303,11 +303,11 @@ def fit_mu_linear_map_from_pairs(x, y, groups):
 
 def fit_mu_linear_map_cloud(pre_mu, post_mu, post_x, ids, decode_rows, joint_idx, n_iter=4):
     """
-    Linear μ_pre -> μ_post on stride clouds.
+    Exploratory linear μ_pre -> μ_post on stride clouds.
 
     Initialize from patient means, then iterate: decode predicted μ, assign each
     pre stride to the nearest actual post stride (hip/knee/ankle MAE), refit the
-    mixed-effects map on those pairs.
+    mixed-effects map on those pairs. Prediction uses fixed effects only.
     """
     ids = list(ids)
     lin = fit_mu_linear_map(
@@ -386,20 +386,6 @@ def latent_change_per_person_sd(mu_pre, mu_post, ids):
     finite = ratios[np.isfinite(ratios)]
     rms = float(np.sqrt(np.mean(finite ** 2))) if finite.size else np.nan
     return rows, rms
-
-
-def linear_map_change_per_person_sd(lin, mu_pre, ids):
-    """Linear-map implied Δμ at the mean pre vector, divided by the SD of pre μ."""
-    ids = list(ids)
-    pre = np.stack([np.asarray(mu_pre[pid], dtype=float).ravel() for pid in ids])
-    mean_pre = pre.mean(axis=0)
-    sd_pre = pre.std(axis=0, ddof=1)
-    predicted = lin.predict(mean_pre.reshape(1, -1)).ravel()
-    delta = predicted - mean_pre
-    ratio = np.divide(delta, sd_pre, out=np.full_like(delta, np.nan), where=sd_pre > 1e-12)
-    finite = ratio[np.isfinite(ratio)]
-    rms = float(np.sqrt(np.mean(finite ** 2))) if finite.size else np.nan
-    return delta, sd_pre, ratio, rms
 
 
 def mcnemar_report(baseline_correct, model_correct):
@@ -842,11 +828,11 @@ def run_evaluation(sections, n_boot, train_ablations):
         [paths["bertaux_hoa"]], surgery_joint_list, batch_size=batch_size
     )
     loader_nm = makeDataset_no_split(paths["nm"], all_angles)
-    loader_dm = makeDataset_no_split(paths["dm"], all_angles)
-    loader_fshd = makeDataset_no_split(paths["fshd"], all_angles)
+    # DM and FSHD reconstruction include the original held-out visits and the
+    # added OpenCap visits. Those added visits stay out of foundation training.
+    loader_dm = makeDataset_no_split_multiple([paths["dm"], paths["nmd_dm"]], all_angles)
+    loader_fshd = makeDataset_no_split_multiple([paths["fshd"], paths["nmd_fshd"]], all_angles)
     loader_pd = makeDataset_no_split(paths["pd"], all_angles)
-    # New holdouts stay out of foundation training and out of the original
-    # reconstruction loaders. They are appended only in the neuromuscular tests.
     loader_nmd_ctl = makeDataset_no_split(paths["nmd_ctl"], all_angles)
     loader_nmd_disease = makeDataset_no_split_multiple(
         [paths["nmd_dm"], paths["nmd_fshd"]], all_angles
@@ -1101,6 +1087,7 @@ def run_evaluation(sections, n_boot, train_ablations):
         say("=" * 72)
         say("Reconstruction")
         say("Participant-level mean absolute error. Angles exclude time and pelvis translations.")
+        say("Myotonic dystrophy and FSHD include the original held-out visits and the added OpenCap visits.")
         cohorts = [
             ("Training, in distribution", train_all),
             ("Validation, in distribution", val_no_opencap),
@@ -1515,12 +1502,15 @@ def run_evaluation(sections, n_boot, train_ablations):
         say("=" * 72)
         say("Total hip arthroplasty")
         say("Validation paired t-test, two-sided. Training MAE is descriptive.")
-        say("Error is the mean absolute error of hip, knee, and ankle angles, in degrees.")
-        say("The primary personalized predictor is a multivariate linear map from mean pre μ to mean post μ,")
-        say("fit on training participants (Ledoit-Wolf shrunk joint covariance). The MLP zTransistor is supplemental.")
+        say("Each predicted pre stride is scored by mean absolute error of hip, knee, and ankle")
+        say("angles to the nearest actual post stride.")
+        say("The personalized predictor is an MLP zTransistor from pre μ to post μ, trained on")
+        say("training stride clouds with nearest-post reconstruction loss.")
+        say("It is compared with the average surgical effect: the training mean pre-to-post")
+        say("kinematic change, added to each pre stride.")
+        say("Exploratory: a linear mixed model from pre μ to assigned post μ, with a subject")
+        say("random intercept and a slope on mean pre μ. Assignment is nearest-post on the training clouds.")
         say("Latent change / person SD is from μ ~ time + (1|subject) on training patient-mean pre/post vectors.")
-        say("Exploratory: cloud-trained zTransistor and a stride-cloud linear μ map (nearest-post assignment,")
-        say("mixed-model fixed effects with subject random intercept and slope) vs nearest actual post stride.")
         say("Positive difference means the personalized model has lower error than the average surgical effect.")
 
         def collect_surgery_strides(loader, model):
@@ -1570,12 +1560,6 @@ def run_evaluation(sections, n_boot, train_ablations):
                 recon = recon * norm_std + norm_mean
                 return recon.detach().cpu().numpy()
 
-        def decode_latent(model, mu_vec, shape):
-            return decode_mu_rows(model, mu_vec, shape)[0]
-
-        def angle_mae(pred, true):
-            return float(np.mean(np.abs(pred[:, lower_idx] - true[:, lower_idx])) * angle_scale)
-
         def nearest_cloud_mae(pred_strides, post_strides):
             """Mean over predicted strides of hip/knee/ankle MAE to the nearest actual post stride."""
             if len(pred_strides) == 0 or len(post_strides) == 0:
@@ -1595,47 +1579,58 @@ def run_evaluation(sections, n_boot, train_ablations):
             say(f"--- {model_name} ---")
             pre_x_tr, post_x_tr, pre_mu_tr, post_mu_tr = collect_surgery_strides(train_surgery, model)
             pre_x_va, post_x_va, pre_mu_va, post_mu_va = collect_surgery_strides(val_surgery, model)
-            x_pre_tr, x_post_tr, mu_pre_tr, mu_post_tr = surgery_patient_means(
+            x_pre_tr, x_post_tr, mu_pre_means, mu_post_means = surgery_patient_means(
                 pre_x_tr, post_x_tr, pre_mu_tr, post_mu_tr
-            )
-            x_pre_va, x_post_va, mu_pre_va, mu_post_va = surgery_patient_means(
-                pre_x_va, post_x_va, pre_mu_va, post_mu_va
             )
             train_ids = sorted(set(x_pre_tr) & set(x_post_tr))
             delta = np.mean([x_post_tr[pid] - x_pre_tr[pid] for pid in train_ids], axis=0)
-            lin_map = fit_mu_linear_map(mu_pre_tr, mu_post_tr, train_ids)
-            say(
-                f"  fitted Ledoit-Wolf linear μ map on {len(train_ids)} training participants "
-                f"(shrinkage={fmt_num(lin_map.shrinkage, 3)})"
-            )
+
+            if model_name == "GaitEncoder":
+                z_path = os.path.join(ROOT, "Final_zTransistor_cloud.pth")
+            else:
+                slug = model_name.lower().replace(" ", "_")
+                z_path = os.path.join(ztrans_dir, f"ztrans_cloud_{slug}.pth")
+            ztrans = uModels.Z_to_Zprime(Z_DIMS, hidden_layers=[64], dropout=0.1).to(device)
+            if os.path.isfile(z_path):
+                ztrans.load_state_dict(torch.load(z_path, map_location=device, weights_only=True))
+                say(f"  loaded MLP zTransistor: {z_path}")
+            else:
+                mu_pre_cloud = {
+                    pid: torch.tensor(np.stack(pre_mu_tr[pid], axis=0), dtype=torch.float32)
+                    for pid in train_ids if pid in pre_mu_tr and pid in post_x_tr
+                }
+                x_post_cloud = {
+                    pid: torch.tensor(np.stack(post_x_tr[pid], axis=0), dtype=torch.float32)
+                    for pid in mu_pre_cloud
+                }
+                optimizer = torch.optim.Adam(ztrans.parameters(), lr=1e-3)
+                uSurgery.train_ztransistor_on_stride_clouds(
+                    ztrans, optimizer, model,
+                    mu_pre_cloud, x_post_cloud, device,
+                    epochs=64, joint_indices=lower_idx, unnormalize=True, verbose=False,
+                )
+                torch.save(ztrans.state_dict(), z_path)
+                say(f"  trained MLP zTransistor: {z_path}")
+            ztrans.eval()
+
             sample_shape = next(iter(post_x_tr.values()))[0].shape
-            lin_map_cloud = fit_mu_linear_map_cloud(
+            lin_map = fit_mu_linear_map_cloud(
                 pre_mu_tr, post_mu_tr, post_x_tr, train_ids,
                 decode_rows=lambda mu, shape=sample_shape: decode_mu_rows(model, mu, shape),
                 joint_idx=lower_idx,
                 n_iter=4,
             )
-            say(f"  fitted exploratory cloud linear μ map: {lin_map_cloud.method}")
-            mixed_rows, mixed_rms = latent_change_per_person_sd(mu_pre_tr, mu_post_tr, train_ids)
-            _, _, _, ols_rms = linear_map_change_per_person_sd(lin_map, mu_pre_tr, train_ids)
+            say(f"  fitted exploratory linear mixed μ map: {lin_map.method}")
+            mixed_rows, mixed_rms = latent_change_per_person_sd(mu_pre_means, mu_post_means, train_ids)
             ratio_txt = ", ".join(f"z{r['dim']}={fmt_num(r['delta_over_sd'], 3)}" for r in mixed_rows)
             say("  training latent change / person SD (mu ~ time + (1|subject)):")
             say(f"    delta/sd: {ratio_txt}")
-            say(
-                f"    RMS |delta/sd| {fmt_num(mixed_rms, 3)}; "
-                f"linear map at mean pre RMS |delta/sd| {fmt_num(ols_rms, 3)}"
-            )
+            say(f"    RMS |delta/sd| {fmt_num(mixed_rms, 3)}")
             add_test(
                 family="surgery", supplemental=supplemental, in_fdr=False,
                 model=model_name, analysis="training latent RMS |delta mu| / person SD",
                 estimate=mixed_rms, ci=(np.nan, np.nan), p=np.nan, n=len(train_ids),
                 notes="RMS of per-dimension mixed-model time effect / random-intercept SD; patient-mean pre/post",
-            )
-            add_test(
-                family="surgery", supplemental=supplemental, in_fdr=False,
-                model=model_name, analysis="training linear map RMS |delta mu| / SD(pre) at mean pre",
-                estimate=ols_rms, ci=(np.nan, np.nan), p=np.nan, n=len(train_ids),
-                notes="Ledoit-Wolf map: predicted post mu minus mean pre mu, divided by SD of training pre mu, then RMS over dimensions",
             )
             for row in mixed_rows:
                 add_test(
@@ -1648,139 +1643,12 @@ def run_evaluation(sections, n_boot, train_ablations):
                     notes=f"{row['method']}; delta_mu={row['delta']:.4g}; person_sd={row['person_sd']:.4g}",
                 )
 
-            if model_name == "GaitEncoder":
-                z_path = os.path.join(ROOT, "Final_zTransistor_muLevel.pth")
-            else:
-                slug = model_name.lower().replace(" ", "_")
-                z_path = os.path.join(ztrans_dir, f"ztrans_{slug}.pth")
-            ztrans = uModels.Z_to_Zprime(Z_DIMS, hidden_layers=[64], dropout=0.1).to(device)
-            if os.path.isfile(z_path):
-                ztrans.load_state_dict(torch.load(z_path, map_location=device, weights_only=True))
-                say(f"  loaded supplemental MLP zTransistor: {z_path}")
-            else:
-                tensors_pre = {pid: torch.tensor(mu_pre_tr[pid], dtype=torch.float32) for pid in train_ids}
-                tensors_post = {pid: torch.tensor(mu_post_tr[pid], dtype=torch.float32) for pid in train_ids}
-                optimizer = torch.optim.Adam(ztrans.parameters(), lr=1e-3)
-                uSurgery.train_ztransistor_on_mu_means(
-                    ztrans, optimizer, tensors_pre, tensors_post, device, epochs=64, verbose=False
-                )
-                torch.save(ztrans.state_dict(), z_path)
-                say(f"  trained supplemental MLP zTransistor: {z_path}")
-            ztrans.eval()
-
-            if model_name == "GaitEncoder":
-                cloud_path = os.path.join(ROOT, "Final_zTransistor_cloud.pth")
-            else:
-                slug = model_name.lower().replace(" ", "_")
-                cloud_path = os.path.join(ztrans_dir, f"ztrans_cloud_{slug}.pth")
-            ztrans_cloud = uModels.Z_to_Zprime(Z_DIMS, hidden_layers=[64], dropout=0.1).to(device)
-            if os.path.isfile(cloud_path):
-                ztrans_cloud.load_state_dict(torch.load(cloud_path, map_location=device, weights_only=True))
-                say(f"  loaded cloud zTransistor: {cloud_path}")
-            else:
-                mu_pre_cloud = {
-                    pid: torch.tensor(np.stack(pre_mu_tr[pid], axis=0), dtype=torch.float32)
-                    for pid in train_ids if pid in pre_mu_tr and pid in post_x_tr
-                }
-                x_post_cloud = {
-                    pid: torch.tensor(np.stack(post_x_tr[pid], axis=0), dtype=torch.float32)
-                    for pid in mu_pre_cloud
-                }
-                optimizer_cloud = torch.optim.Adam(ztrans_cloud.parameters(), lr=1e-3)
-                uSurgery.train_ztransistor_on_stride_clouds(
-                    ztrans_cloud, optimizer_cloud, model,
-                    mu_pre_cloud, x_post_cloud, device,
-                    epochs=64, joint_indices=lower_idx, unnormalize=True, verbose=False,
-                )
-                torch.save(ztrans_cloud.state_dict(), cloud_path)
-                say(f"  trained cloud zTransistor: {cloud_path}")
-            ztrans_cloud.eval()
-
-            def patient_errors(x_pre, x_post, mu_pre):
-                average, linear, mlp = {}, {}, {}
-                for pid, pre in x_pre.items():
-                    if pid not in x_post or pid not in mu_pre:
-                        continue
-                    true = x_post[pid]
-                    average[pid] = angle_mae(pre + delta, true)
-                    lin_pred = decode_latent(model, predict_mu_linear_map(lin_map, mu_pre[pid]), true.shape)
-                    linear[pid] = angle_mae(lin_pred, true)
-                    with torch.no_grad():
-                        mu_hat = ztrans(torch.tensor(mu_pre[pid], dtype=torch.float32, device=device).view(1, -1))
-                    mlp_pred = decode_latent(model, mu_hat.detach().cpu().numpy().ravel(), true.shape)
-                    mlp[pid] = angle_mae(mlp_pred, true)
-                return average, linear, mlp
-
-            for split_name, bundle, infer in (
-                ("Training", (x_pre_tr, x_post_tr, mu_pre_tr), False),
-                ("Validation", (x_pre_va, x_post_va, mu_pre_va), True),
-            ):
-                average, linear, mlp = patient_errors(*bundle)
-                ids = sorted(set(average) & set(linear) & set(mlp))
-                base = np.array([average[pid] for pid in ids])
-                lin_err = np.array([linear[pid] for pid in ids])
-                mlp_err = np.array([mlp[pid] for pid in ids])
-                lin_report = paired_t(base, lin_err)
-                mlp_report = paired_t(base, mlp_err)
-                say(
-                    f"  {split_name}: average effect {fmt_ci(lin_report['baseline_mean'], *lin_report['baseline_ci'])} "
-                    f"{angle_unit} (SD {fmt_num(lin_report['baseline_sd'])}); "
-                    f"linear μ map {fmt_ci(lin_report['model_mean'], *lin_report['model_ci'])} "
-                    f"{angle_unit} (SD {fmt_num(lin_report['model_sd'])}); n={lin_report['n']}"
-                )
-                say(
-                    f"    supplemental MLP zTransistor {fmt_ci(mlp_report['model_mean'], *mlp_report['model_ci'])} "
-                    f"{angle_unit} (SD {fmt_num(mlp_report['model_sd'])})"
-                )
-                if infer:
-                    say(
-                        f"    paired difference (average - linear μ map) "
-                        f"{fmt_ci(lin_report['diff'], *lin_report['diff_ci'])}; "
-                        f"t({lin_report['df']})={fmt_num(lin_report['t'])}, {p_label('p', lin_report['p'])}; "
-                        f"paired d={fmt_ci(lin_report['d'], *lin_report['d_ci'])}"
-                    )
-                    say(
-                        f"    supplemental paired difference (average - MLP zTransistor) "
-                        f"{fmt_ci(mlp_report['diff'], *mlp_report['diff_ci'])}; "
-                        f"t({mlp_report['df']})={fmt_num(mlp_report['t'])}, {p_label('p', mlp_report['p'])}; "
-                        f"paired d={fmt_ci(mlp_report['d'], *mlp_report['d_ci'])}"
-                    )
-                    add_test(
-                        family="surgery", supplemental=supplemental, in_fdr=False,
-                        model=model_name, analysis="validation paired MAE, average effect vs linear μ map",
-                        estimate=lin_report["diff"], ci=lin_report["diff_ci"], statistic=lin_report["t"],
-                        stat_name="t", df=lin_report["df"], p=lin_report["p"], effect=lin_report["d"],
-                        effect_ci=lin_report["d_ci"], n=lin_report["n"],
-                        notes="two-sided paired t; Ledoit-Wolf multivariate linear μ_pre→μ_post; prespecified validation comparison, not in NM or PD FDR",
-                    )
-                    add_test(
-                        family="surgery", supplemental=True, in_fdr=False,
-                        model=model_name, analysis="validation paired MAE, average effect vs MLP zTransistor",
-                        estimate=mlp_report["diff"], ci=mlp_report["diff_ci"], statistic=mlp_report["t"],
-                        stat_name="t", df=mlp_report["df"], p=mlp_report["p"], effect=mlp_report["d"],
-                        effect_ci=mlp_report["d_ci"], n=mlp_report["n"],
-                        notes="two-sided paired t; supplemental MLP; not in NM or PD FDR",
-                    )
-                else:
-                    add_test(
-                        family="surgery", supplemental=supplemental, in_fdr=False,
-                        model=model_name, analysis="training linear μ map angle MAE",
-                        estimate=lin_report["model_mean"], ci=lin_report["model_ci"], sd=lin_report["model_sd"],
-                        p=np.nan, n=lin_report["n"], notes="descriptive; Ledoit-Wolf linear map was fit on these participants",
-                    )
-                    add_test(
-                        family="surgery", supplemental=True, in_fdr=False,
-                        model=model_name, analysis="training MLP zTransistor angle MAE",
-                        estimate=mlp_report["model_mean"], ci=mlp_report["model_ci"], sd=mlp_report["model_sd"],
-                        p=np.nan, n=mlp_report["n"], notes="descriptive; supplemental MLP; the model was fit on these participants",
-                    )
-
-            say("  Exploratory stride clouds (MAE to nearest actual post stride)")
+            say("  Stride-level personalization (MAE to nearest actual post stride)")
             for split_name, pre_x, post_x, pre_mu, post_mu, infer in (
                 ("Training", pre_x_tr, post_x_tr, pre_mu_tr, post_mu_tr, False),
                 ("Validation", pre_x_va, post_x_va, pre_mu_va, post_mu_va, True),
             ):
-                average, linear, cloud, oracle = {}, {}, {}, {}
+                average, linear, mlp, oracle = {}, {}, {}, {}
                 n_pre, n_post = [], []
                 for pid in sorted(set(pre_x) & set(post_x) & set(pre_mu) & set(post_mu)):
                     posts = post_x[pid]
@@ -1789,97 +1657,98 @@ def run_evaluation(sections, n_boot, train_ablations):
                         continue
                     shape = posts[0].shape
                     avg_pred = [p + delta for p in pres]
-                    lin_mu = np.stack([predict_mu_linear_map(lin_map_cloud, mu) for mu in pre_mu[pid]], axis=0)
+                    lin_mu = np.stack([predict_mu_linear_map(lin_map, mu) for mu in pre_mu[pid]], axis=0)
                     lin_pred = decode_mu_rows(model, lin_mu, shape)
                     with torch.no_grad():
                         z_in = torch.tensor(np.stack(pre_mu[pid], axis=0), dtype=torch.float32, device=device)
-                        cloud_mu = ztrans_cloud(z_in).detach().cpu().numpy()
-                    cloud_pred = decode_mu_rows(model, cloud_mu, shape)
+                        mlp_mu = ztrans(z_in).detach().cpu().numpy()
+                    mlp_pred = decode_mu_rows(model, mlp_mu, shape)
                     oracle_pred = decode_mu_rows(model, np.stack(post_mu[pid], axis=0), shape)
                     average[pid] = nearest_cloud_mae(avg_pred, posts)
                     linear[pid] = nearest_cloud_mae(lin_pred, posts)
-                    cloud[pid] = nearest_cloud_mae(cloud_pred, posts)
+                    mlp[pid] = nearest_cloud_mae(mlp_pred, posts)
                     oracle[pid] = nearest_cloud_mae(oracle_pred, posts)
                     n_pre.append(len(pres))
                     n_post.append(len(posts))
-                ids = sorted(set(average) & set(linear) & set(cloud) & set(oracle))
+                ids = sorted(set(average) & set(linear) & set(mlp) & set(oracle))
                 if not ids:
-                    say(f"  {split_name} stride clouds: no paired patients")
+                    say(f"  {split_name}: no paired patients")
                     continue
                 base = np.array([average[pid] for pid in ids])
                 lin_err = np.array([linear[pid] for pid in ids])
-                cloud_err = np.array([cloud[pid] for pid in ids])
+                mlp_err = np.array([mlp[pid] for pid in ids])
                 ora_err = np.array([oracle[pid] for pid in ids])
                 lin_report = paired_t(base, lin_err)
-                cloud_report = paired_t(base, cloud_err)
+                mlp_report = paired_t(base, mlp_err)
                 ora_mean, ora_lo, ora_hi, ora_sd, _ = mean_ci(ora_err)
                 say(
-                    f"  {split_name} stride clouds: average effect "
-                    f"{fmt_ci(lin_report['baseline_mean'], *lin_report['baseline_ci'])} {angle_unit} "
-                    f"(SD {fmt_num(lin_report['baseline_sd'])}); "
-                    f"cloud linear μ map {fmt_ci(lin_report['model_mean'], *lin_report['model_ci'])} {angle_unit} "
-                    f"(SD {fmt_num(lin_report['model_sd'])}); n={lin_report['n']} "
+                    f"  {split_name}: average effect "
+                    f"{fmt_ci(mlp_report['baseline_mean'], *mlp_report['baseline_ci'])} {angle_unit} "
+                    f"(SD {fmt_num(mlp_report['baseline_sd'])}); "
+                    f"MLP zTransistor {fmt_ci(mlp_report['model_mean'], *mlp_report['model_ci'])} {angle_unit} "
+                    f"(SD {fmt_num(mlp_report['model_sd'])}); n={mlp_report['n']} "
                     f"(mean {fmt_num(np.mean(n_pre), 1)} pre / {fmt_num(np.mean(n_post), 1)} post strides)"
                 )
                 say(
-                    f"    cloud zTransistor {fmt_ci(cloud_report['model_mean'], *cloud_report['model_ci'])} "
-                    f"{angle_unit}; oracle decode-post "
-                    f"{fmt_ci(ora_mean, ora_lo, ora_hi)} {angle_unit} (SD {fmt_num(ora_sd)})"
+                    f"    exploratory linear mixed μ map "
+                    f"{fmt_ci(lin_report['model_mean'], *lin_report['model_ci'])} {angle_unit} "
+                    f"(SD {fmt_num(lin_report['model_sd'])}); "
+                    f"oracle decode-post {fmt_ci(ora_mean, ora_lo, ora_hi)} {angle_unit} (SD {fmt_num(ora_sd)})"
                 )
                 if infer:
                     say(
-                        f"    paired difference (average - cloud zTransistor) "
-                        f"{fmt_ci(cloud_report['diff'], *cloud_report['diff_ci'])}; "
-                        f"t({cloud_report['df']})={fmt_num(cloud_report['t'])}, {p_label('p', cloud_report['p'])}; "
-                        f"paired d={fmt_ci(cloud_report['d'], *cloud_report['d_ci'])}"
+                        f"    paired difference (average - MLP zTransistor) "
+                        f"{fmt_ci(mlp_report['diff'], *mlp_report['diff_ci'])}; "
+                        f"t({mlp_report['df']})={fmt_num(mlp_report['t'])}, {p_label('p', mlp_report['p'])}; "
+                        f"paired d={fmt_ci(mlp_report['d'], *mlp_report['d_ci'])}"
                     )
                     say(
-                        f"    paired difference (average - cloud linear μ map) "
+                        f"    exploratory paired difference (average - linear mixed μ map) "
                         f"{fmt_ci(lin_report['diff'], *lin_report['diff_ci'])}; "
                         f"t({lin_report['df']})={fmt_num(lin_report['t'])}, {p_label('p', lin_report['p'])}; "
                         f"paired d={fmt_ci(lin_report['d'], *lin_report['d_ci'])}"
                     )
                     add_test(
-                        family="surgery", supplemental=True, in_fdr=False,
+                        family="surgery", supplemental=supplemental, in_fdr=False,
                         model=model_name,
-                        analysis="exploratory validation nearest-post-stride MAE, average effect vs cloud zTransistor",
-                        estimate=cloud_report["diff"], ci=cloud_report["diff_ci"], statistic=cloud_report["t"],
-                        stat_name="t", df=cloud_report["df"], p=cloud_report["p"], effect=cloud_report["d"],
-                        effect_ci=cloud_report["d_ci"], n=cloud_report["n"],
-                        notes="exploratory; zTransistor trained with nearest-post recon loss; not in FDR",
+                        analysis="validation nearest-post-stride MAE, average effect vs MLP zTransistor",
+                        estimate=mlp_report["diff"], ci=mlp_report["diff_ci"], statistic=mlp_report["t"],
+                        stat_name="t", df=mlp_report["df"], p=mlp_report["p"], effect=mlp_report["d"],
+                        effect_ci=mlp_report["d_ci"], n=mlp_report["n"],
+                        notes="two-sided paired t; MLP trained with nearest-post reconstruction loss; prespecified validation comparison, outside the NM and PD FDR families",
                     )
                     add_test(
                         family="surgery", supplemental=True, in_fdr=False,
                         model=model_name,
-                        analysis="exploratory validation nearest-post-stride MAE, average effect vs cloud linear μ map",
+                        analysis="exploratory validation nearest-post-stride MAE, average effect vs linear mixed μ map",
                         estimate=lin_report["diff"], ci=lin_report["diff_ci"], statistic=lin_report["t"],
                         stat_name="t", df=lin_report["df"], p=lin_report["p"], effect=lin_report["d"],
                         effect_ci=lin_report["d_ci"], n=lin_report["n"],
-                        notes="exploratory; nearest-post assignment + mixed FE with subject RE intercept and slope on mean pre mu; not in FDR",
+                        notes="exploratory; nearest-post assignment; mixed-model fixed effects with subject random intercept and slope on mean pre mu; outside the FDR families",
                     )
                     add_test(
                         family="surgery", supplemental=True, in_fdr=False,
                         model=model_name,
-                        analysis="exploratory validation nearest-post-stride MAE, oracle decode of true post μ",
+                        analysis="validation nearest-post-stride MAE, oracle decode of true post μ",
                         estimate=ora_mean, ci=(ora_lo, ora_hi), sd=ora_sd, p=np.nan, n=len(ids),
                         notes="reconstruction floor: decode actual post μ, MAE to nearest actual post stride",
                     )
                 else:
                     add_test(
-                        family="surgery", supplemental=True, in_fdr=False,
+                        family="surgery", supplemental=supplemental, in_fdr=False,
                         model=model_name,
-                        analysis="exploratory training nearest-post-stride MAE, cloud zTransistor",
-                        estimate=cloud_report["model_mean"], ci=cloud_report["model_ci"], sd=cloud_report["model_sd"],
-                        p=np.nan, n=cloud_report["n"],
-                        notes="descriptive exploratory; nearest-post recon zTransistor fit on these participants",
+                        analysis="training nearest-post-stride MAE, MLP zTransistor",
+                        estimate=mlp_report["model_mean"], ci=mlp_report["model_ci"], sd=mlp_report["model_sd"],
+                        p=np.nan, n=mlp_report["n"],
+                        notes="descriptive; nearest-post recon zTransistor was fit on these participants",
                     )
                     add_test(
                         family="surgery", supplemental=True, in_fdr=False,
                         model=model_name,
-                        analysis="exploratory training nearest-post-stride MAE, cloud linear μ map",
+                        analysis="exploratory training nearest-post-stride MAE, linear mixed μ map",
                         estimate=lin_report["model_mean"], ci=lin_report["model_ci"], sd=lin_report["model_sd"],
                         p=np.nan, n=lin_report["n"],
-                        notes="descriptive exploratory; nearest-post assignment + mixed FE",
+                        notes="descriptive exploratory; nearest-post assignment and subject slopes; fit on these participants",
                     )
 
     apply_fdr(tests)
