@@ -24,6 +24,8 @@ Supplemental 16-dimensional models are reported on the same tasks and are not
 entered into the FDR correction:
 
 * PCA fit on unimpaired training strides
+* PCA fit on the same 70% foundation training split as GaitEncoder and the
+  deep-learning ablations
 * VAE with the gait-speed loss weight set to 0 (KL retained)
 * deterministic autoencoder with gait-speed and KL weights set to 0
 
@@ -905,7 +907,7 @@ def run_evaluation(sections, n_boot, train_ablations):
             return z @ self.components.to(dtype=z.dtype) + self.pca_mean.to(dtype=z.dtype)
 
     class PCAEncoder(torch.nn.Module):
-        """16-component PCA fit on normalized unimpaired training strides."""
+        """16-component PCA in the same normalized stride space as GaitEncoder."""
 
         def __init__(self, pca_model, norm_mean, norm_std):
             super().__init__()
@@ -924,6 +926,18 @@ def run_evaluation(sections, n_boot, train_ablations):
             recon_t = torch.tensor(recon, device=x.device, dtype=x.dtype)
             return recon_t, mu, mu, torch.zeros_like(mu), torch.zeros(mu.shape[0], device=x.device, dtype=x.dtype)
 
+    def fit_pca(rows, description):
+        rows = np.asarray(rows, dtype=np.float64)
+        fitted = PCA(n_components=Z_DIMS, random_state=SEED).fit(rows)
+        encoder = PCAEncoder(fitted, mean, std).to(device)
+        encoder.eval()
+        say(
+            f"PCA variance explained by 16 components ({description}): "
+            f"{100 * fitted.explained_variance_ratio_.sum():.1f}% "
+            f"(n={rows.shape[0]} strides)."
+        )
+        return encoder
+
     say("Fitting 16D PCA on unimpaired training strides...")
     pca_rows = []
     for batch in train_healthy:
@@ -932,14 +946,17 @@ def run_evaluation(sections, n_boot, train_ablations):
             if meta["subjectTags"] == "['healthy']":
                 norm = (feats[i] - mean_np) / std_np
                 pca_rows.append(norm.reshape(-1))
-    pca_rows = np.asarray(pca_rows, dtype=np.float64)
-    pca = PCA(n_components=Z_DIMS, random_state=SEED).fit(pca_rows)
-    pca_model = PCAEncoder(pca, mean, std).to(device)
-    pca_model.eval()
-    say(
-        f"PCA variance explained by 16 components: "
-        f"{100 * pca.explained_variance_ratio_.sum():.1f}% "
-        f"(n={pca_rows.shape[0]} unimpaired strides)."
+    pca_model = fit_pca(pca_rows, "unimpaired training strides")
+
+    # Same subjects as GaitEncoder and the deep-learning ablations: the 70%
+    # patient split of the foundation datasets. Each training stride is used
+    # once, in dataset order, so the fit does not depend on loader shuffle.
+    say("Fitting 16D PCA on the GaitEncoder training cohort...")
+    cohort_feats = np.asarray(train_all.dataset.features, dtype=np.float64)
+    cohort_norm = (cohort_feats - mean_np) / std_np
+    pca_cohort_model = fit_pca(
+        cohort_norm.reshape(cohort_norm.shape[0], -1),
+        "GaitEncoder training cohort",
     )
 
     supplemental_dir = os.path.join(ROOT, "saved_models_supplemental")
@@ -1020,6 +1037,7 @@ def run_evaluation(sections, n_boot, train_ablations):
     models = [
         ("GaitEncoder", paper_model, False),
         ("PCA-16 unimpaired", pca_model, True),
+        ("PCA-16 training cohort", pca_cohort_model, True),
         ("VAE gait-speed ablated", ablated_model, True),
         ("AE-16 plain", ae_model, True),
     ]
