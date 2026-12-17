@@ -13,6 +13,12 @@ ways requested for the revision:
 * Parkinson's regressions are linear mixed models with a random intercept for
   subject, so on- and off-medication visits are repeated measures from the same
   person. Leave-one-subject-out holds out both medication states together.
+  The FDR-adjusted p-value is the two-sided Pearson test of the LOSO
+  correlation. A subject bootstrap supplies the 95% interval for that r.
+  A subject-level UPDRS permutation of the LOSO pipeline is also reported
+  and is not FDR-adjusted. The in-sample slope or likelihood-ratio
+  statistic is descriptive. Permutation p-values are discrete with
+  resolution 1/(n_perm+1).
 * Hip arthroplasty personalization scores each predicted post stride by MAE to
   the nearest actual post stride. The predictor is an MLP zTransistor trained
   on that nearest-post reconstruction loss. An exploratory linear mixed model
@@ -61,6 +67,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 SEED = 42
 Z_DIMS = 16
 N_BOOT = 2000
+N_PERM = 1000
 
 
 # ---------------------------------------------------------------------------
@@ -436,15 +443,30 @@ def balanced_accuracy_ci(y_true, y_pred, n_boot=N_BOOT, seed=SEED):
     return point, float(lo), float(hi)
 
 
+def _pearson_rp(y, yhat):
+    y = np.asarray(y, dtype=float)
+    yhat = np.asarray(yhat, dtype=float)
+    keep = np.isfinite(y) & np.isfinite(yhat)
+    y, yhat = y[keep], yhat[keep]
+    if y.size < 3 or np.std(y) == 0 or np.std(yhat) == 0:
+        return np.nan, np.nan
+    result = stats.pearsonr(y, yhat)
+    return float(result[0]), float(result[1])
+
+
+def _pearson_r(y, yhat):
+    return _pearson_rp(y, yhat)[0]
+
+
 def subject_bootstrap_r(subjects, y, yhat, n_boot=N_BOOT, seed=SEED):
     subjects = np.asarray(subjects)
     y = np.asarray(y, dtype=float)
     yhat = np.asarray(yhat, dtype=float)
     keep = np.isfinite(y) & np.isfinite(yhat)
     subjects, y, yhat = subjects[keep], y[keep], yhat[keep]
-    if y.size < 3 or np.std(y) == 0 or np.std(yhat) == 0:
-        return np.nan, np.nan, np.nan
-    point = float(stats.pearsonr(y, yhat)[0])
+    point, p = _pearson_rp(y, yhat)
+    if not np.isfinite(point):
+        return np.nan, np.nan, np.nan, np.nan
     uniq = np.unique(subjects)
     buckets = {s: np.flatnonzero(subjects == s) for s in uniq}
     rng = np.random.default_rng(seed)
@@ -456,9 +478,9 @@ def subject_bootstrap_r(subjects, y, yhat, n_boot=N_BOOT, seed=SEED):
             continue
         scores.append(stats.pearsonr(y[idx], yhat[idx])[0])
     if len(scores) < 10:
-        return point, np.nan, np.nan
+        return point, np.nan, np.nan, p
     lo, hi = np.percentile(scores, [2.5, 97.5])
-    return point, float(lo), float(hi)
+    return point, float(lo), float(hi), p
 
 
 def apply_fdr(tests):
@@ -516,18 +538,111 @@ def _standardize(X, mu=None, sd=None):
     return (X - mu) / sd, mu, sd
 
 
-def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, seed=SEED):
+def _loso_predict(y, X_raw, groups, standardize):
+    """Leave-one-subject-out fixed-effect predictions. Both rows of a subject are held out together."""
+    y = np.asarray(y, dtype=float)
+    X_raw = _design(X_raw)
+    groups = np.asarray(groups)
+    yhat = np.full(len(y), np.nan)
+    n_loso_fallback = 0
+
+    def prepare(X, mu=None, sd=None):
+        if standardize:
+            return _standardize(X, mu, sd)
+        return _design(X), None, None
+
+    for subject in pd.unique(groups):
+        train = groups != subject
+        test = ~train
+        X_train, mu_s, sd_s = prepare(X_raw[train])
+        X_test, _, _ = prepare(X_raw[test], mu_s, sd_s)
+        try:
+            fold = _fit_mixed(y[train], X_train, groups[train], reml=True)
+            beta = np.asarray(fold.fe_params, dtype=float)
+        except Exception:
+            n_loso_fallback += 1
+            beta = np.asarray(_fit_cluster_ols(y[train], X_train, groups[train]).params, dtype=float)
+        exog_test = np.column_stack([np.ones(int(test.sum())), X_test])
+        yhat[test] = exog_test @ beta
+    return yhat, n_loso_fallback
+
+
+def _permute_outcome_by_subject(y, subjects, states, rng):
+    """
+    Reassign outcome bundles across subjects who share the same set of states.
+
+    On and off values from one person move together and are reattached by state.
+    A subject with only one scored visit is exchanged only with other one-visit subjects.
+    """
+    y = np.asarray(y, dtype=float)
+    subjects = np.asarray(subjects)
+    states = np.asarray(states).astype(str)
+    y_perm = y.copy()
+    rows = {}
+    for i, (sid, state) in enumerate(zip(subjects, states)):
+        rows.setdefault(sid, {})[state] = i
+    by_sig = {}
+    for sid, state_map in rows.items():
+        by_sig.setdefault(tuple(sorted(state_map)), []).append(sid)
+    for sids in by_sig.values():
+        if len(sids) < 2:
+            continue
+        donors = rng.permutation(np.asarray(sids, dtype=object))
+        for recipient, donor in zip(sids, donors):
+            for state, idx in rows[recipient].items():
+                y_perm[idx] = y[rows[donor][state]]
+    return y_perm
+
+
+def _loso_permutation_p(y, X_raw, groups, states, standardize, observed_r, n_perm, seed):
+    """Two-sided subject-permutation p for the LOSO correlation, including the observed result."""
+    n_perm = int(n_perm)
+    if n_perm < 0:
+        raise ValueError(f"n_perm must be non-negative, got {n_perm}")
+    if n_perm == 0 or not np.isfinite(observed_r):
+        return np.nan, 0, np.nan
+    rng = np.random.default_rng(seed)
+    extreme = 0
+    finite = 0
+    abs_sum = 0.0
+    threshold = abs(float(observed_r))
+    for _ in range(n_perm):
+        y_perm = _permute_outcome_by_subject(y, groups, states, rng)
+        yhat, _ = _loso_predict(y_perm, X_raw, groups, standardize)
+        r_perm = _pearson_r(y_perm, yhat)
+        if not np.isfinite(r_perm):
+            continue
+        finite += 1
+        abs_sum += abs(r_perm)
+        if abs(r_perm) >= threshold:
+            extreme += 1
+    if finite == 0:
+        return np.nan, 0, np.nan
+    return (extreme + 1) / (finite + 1), finite, abs_sum / finite
+
+
+def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, n_perm=N_PERM, seed=SEED):
     """
     Mixed model y ~ X + (1 | subject), plus subject-holdout predictive correlation.
 
-    One predictor uses a two-sided Wald test and reports the slope. Several
-    predictors use a likelihood-ratio test against a random-intercept-only model.
-    Leave-one-subject-out removes both medication states of the held-out person.
+    The FDR-adjusted p-value is the two-sided Pearson test of the LOSO
+    correlation. A subject bootstrap supplies its 95% interval. A subject-level
+    permutation of UPDRS, with LOSO refit each time, is also reported.
+    One predictor still reports an in-sample slope. Several predictors still
+    report an in-sample likelihood-ratio statistic. Those in-sample results
+    are descriptive. Leave-one-subject-out removes both medication states of
+    the held-out person.
     """
-    work = df[["subject", y_col, *x_cols]].dropna().reset_index(drop=True)
+    keep = ["subject", y_col, *x_cols]
+    if "state" in df.columns:
+        keep = ["subject", "state", y_col, *x_cols]
+    work = df[keep].dropna().reset_index(drop=True)
+    if "state" not in work.columns:
+        work["state"] = work.groupby("subject").cumcount().astype(str)
     y = work[y_col].to_numpy(dtype=float)
     X_raw = work[x_cols].to_numpy(dtype=float)
     groups = work["subject"].to_numpy()
+    states = work["state"].to_numpy()
     n_subjects = int(pd.unique(groups).size)
     both = int(work.groupby("subject").size().ge(2).sum())
     multi = X_raw.shape[1] > 1
@@ -546,7 +661,7 @@ def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, seed=SEE
             lr = float(2 * (full.llf - null.llf))
             lr = max(lr, 0.0)
             df_test = int(X.shape[1])
-            p = float(stats.chi2.sf(lr, df_test))
+            p_insample = float(stats.chi2.sf(lr, df_test))
             stat, stat_name = lr, "LRT chi2"
             slope = slope_ci = np.nan
         else:
@@ -556,7 +671,7 @@ def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, seed=SEE
             pvalues = np.asarray(full.pvalues, dtype=float)
             slope = float(params[1])
             slope_ci = (float(ci[1, 0]), float(ci[1, 1]))
-            p = float(pvalues[1])
+            p_insample = float(pvalues[1])
             stat, stat_name = float(np.asarray(full.tvalues, dtype=float)[1]), "Wald t"
             df_test = int(getattr(full, "df_resid", n_subjects - 2))
     except Exception as exc:
@@ -567,7 +682,7 @@ def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, seed=SEE
             k = X.shape[1] + 1
             R = np.eye(k)[1:]
             wald = ols.wald_test(R, scalar=True)
-            p = float(np.asarray(wald.pvalue).reshape(-1)[0])
+            p_insample = float(np.asarray(wald.pvalue).reshape(-1)[0])
             stat, stat_name = float(np.asarray(wald.statistic).reshape(-1)[0]), "Wald chi2"
             df_test = int(X.shape[1])
             slope = slope_ci = np.nan
@@ -575,33 +690,23 @@ def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, seed=SEE
             ci = np.asarray(ols.conf_int(), dtype=float)
             slope = float(ols.params[1])
             slope_ci = (float(ci[1, 0]), float(ci[1, 1]))
-            p = float(ols.pvalues[1])
+            p_insample = float(ols.pvalues[1])
             stat, stat_name = float(ols.tvalues[1]), "Wald t"
             df_test = int(ols.df_resid)
 
-    yhat = np.full(len(work), np.nan)
-    n_loso_fallback = 0
-    for subject in pd.unique(groups):
-        train = work["subject"].to_numpy() != subject
-        test = ~train
-        X_train, mu_s, sd_s = prepare(X_raw[train])
-        X_test, _, _ = prepare(X_raw[test], mu_s, sd_s)
-        try:
-            fold = _fit_mixed(y[train], X_train, groups[train], reml=True)
-            beta = np.asarray(fold.fe_params, dtype=float)
-        except Exception:
-            n_loso_fallback += 1
-            beta = np.asarray(_fit_cluster_ols(y[train], X_train, groups[train]).params, dtype=float)
-        exog_test = np.column_stack([np.ones(int(test.sum())), X_test])
-        yhat[test] = exog_test @ beta
-
-    r, r_lo, r_hi = subject_bootstrap_r(groups, y, yhat, n_boot=n_boot, seed=seed)
+    yhat, n_loso_fallback = _loso_predict(y, X_raw, groups, standardize)
+    r, r_lo, r_hi, p = subject_bootstrap_r(groups, y, yhat, n_boot=n_boot, seed=seed)
+    p_perm, n_perm_finite, r_perm_mean_abs = _loso_permutation_p(
+        y, X_raw, groups, states, standardize, r, n_perm, seed
+    )
     return {
         "method": method,
         "n_obs": int(len(work)),
         "n_subjects": n_subjects,
         "n_subjects_both_states": both,
         "p": p,
+        "p_insample": p_insample,
+        "p_perm": p_perm,
         "stat": stat,
         "stat_name": stat_name,
         "df": df_test,
@@ -609,6 +714,9 @@ def parkinsons_lme(df, y_col, x_cols, standardize=False, n_boot=N_BOOT, seed=SEE
         "slope_ci": slope_ci if isinstance(slope_ci, tuple) else (np.nan, np.nan),
         "r": r,
         "r_ci": (r_lo, r_hi),
+        "n_perm": int(n_perm),
+        "n_perm_finite": int(n_perm_finite),
+        "r_perm_mean_abs": r_perm_mean_abs,
         "n_loso_fallback": n_loso_fallback,
     }
 
@@ -618,24 +726,60 @@ def _self_test():
     subjects = np.repeat(np.arange(40), 2)
     x = rng.normal(size=subjects.size)
     y = 0.5 + 2.0 * x + rng.normal(scale=0.8, size=40)[subjects] + rng.normal(scale=0.4, size=subjects.size)
-    frame = pd.DataFrame({"subject": subjects, "y": y, "x": x, "state": np.tile(["off", "on"], 40)})
-    out = parkinsons_lme(frame, "y", ["x"], standardize=False, n_boot=200, seed=0)
+    states = np.tile(["off", "on"], 40)
+    frame = pd.DataFrame({"subject": subjects, "y": y, "x": x, "state": states})
+    perm_y = _permute_outcome_by_subject(y, subjects, states, np.random.default_rng(1))
+
+    def _pair_key(values):
+        pairs = []
+        for sid in np.unique(subjects):
+            mask = subjects == sid
+            bundle = {st: float(val) for val, st in zip(values[mask], states[mask])}
+            pairs.append((round(bundle["off"], 8), round(bundle["on"], 8)))
+        return sorted(pairs)
+
+    if _pair_key(perm_y) != _pair_key(y):
+        raise AssertionError("subject permutation changed the on/off outcome bundles")
+    if np.array_equal(perm_y, y):
+        raise AssertionError("subject permutation left every outcome in place")
+
+    n_perm_test = 199
+    out = parkinsons_lme(frame, "y", ["x"], standardize=False, n_boot=200, n_perm=n_perm_test, seed=0)
     if not (out["slope_ci"][0] < 2.0 < out["slope_ci"][1]):
         raise AssertionError(f"mixed-model slope CI missed 2: {out['slope']} {out['slope_ci']}")
-    if not (out["p"] < 0.001):
-        raise AssertionError(f"expected a clear slope, p={out['p']}")
+    if not (out["p_insample"] < 0.001):
+        raise AssertionError(f"expected a clear in-sample slope, p={out['p_insample']}")
     # Held-out correlation should be positive and the CI should exclude 0.
+    # Permutation p cannot be smaller than 1/(n_perm+1).
     if not (out["r"] > 0.5 and out["r_ci"][0] > 0):
         raise AssertionError(f"LOSO r was unexpected: {out['r']} {out['r_ci']}")
+    if not (out["p"] < 0.001):
+        raise AssertionError(f"LOSO Pearson p was unexpected: {out['p']}")
+    if not (out["p_perm"] <= 0.05):
+        raise AssertionError(f"LOSO permutation p was unexpected: {out['p_perm']}")
+    if not (np.isfinite(out["r_perm_mean_abs"]) and out["r_perm_mean_abs"] < abs(out["r"])):
+        raise AssertionError(
+            f"null |r| was not smaller than LOSO r: {out['r_perm_mean_abs']} vs {out['r']}"
+        )
 
     latent = rng.normal(size=(subjects.size, 4))
     y_lat = 1.0 + latent @ np.array([0.4, -0.2, 0.0, 0.5]) + rng.normal(scale=0.5, size=40)[subjects]
     lat_df = pd.DataFrame(latent, columns=[f"z{i}" for i in range(4)])
     lat_df["subject"] = subjects
+    lat_df["state"] = states
     lat_df["y"] = y_lat
-    lat = parkinsons_lme(lat_df, "y", [f"z{i}" for i in range(4)], standardize=True, n_boot=100, seed=1)
-    if not (lat["p"] < 0.05 and lat["r"] > 0):
-        raise AssertionError(f"multivariate mixed model failed: p={lat['p']} r={lat['r']}")
+    lat = parkinsons_lme(
+        lat_df, "y", [f"z{i}" for i in range(4)], standardize=True, n_boot=100, n_perm=n_perm_test, seed=1
+    )
+    if not (lat["p_insample"] < 0.05 and lat["r"] > 0 and lat["p"] < 0.05 and lat["p_perm"] <= 0.05):
+        raise AssertionError(
+            f"multivariate mixed model failed: in-sample p={lat['p_insample']} "
+            f"Pearson p={lat['p']} permutation p={lat['p_perm']} r={lat['r']}"
+        )
+    if not (np.isfinite(lat["r_perm_mean_abs"]) and lat["r_perm_mean_abs"] < abs(lat["r"])):
+        raise AssertionError(
+            f"multivariate null |r| was not smaller than LOSO r: {lat['r_perm_mean_abs']} vs {lat['r']}"
+        )
 
     a = rng.normal(loc=0.0, scale=1.0, size=30)
     b = rng.normal(loc=0.8, scale=1.0, size=40)
@@ -697,9 +841,19 @@ def _self_test():
     if tests[0]["family"] == tests[3]["family"]:
         raise AssertionError("families leaked")
     print("Self-test passed.")
-    print(f"  scalar LME slope {fmt_ci(out['slope'], *out['slope_ci'])}, {p_label('p', out['p'])}")
-    print(f"  scalar LOSO r {fmt_ci(out['r'], *out['r_ci'])}")
-    print(f"  4D LRT {p_label('p', lat['p'])}, LOSO r {fmt_ci(lat['r'], *lat['r_ci'])}")
+    print(
+        f"  scalar LME slope {fmt_ci(out['slope'], *out['slope_ci'])}, "
+        f"in-sample {p_label('p', out['p_insample'])}"
+    )
+    print(
+        f"  scalar LOSO r {fmt_ci(out['r'], *out['r_ci'])}, "
+        f"Pearson {p_label('p', out['p'])}, permutation {p_label('p', out['p_perm'])}"
+    )
+    print(
+        f"  4D in-sample LRT {p_label('p', lat['p_insample'])}, "
+        f"LOSO r {fmt_ci(lat['r'], *lat['r_ci'])}, "
+        f"Pearson {p_label('p', lat['p'])}, permutation {p_label('p', lat['p_perm'])}"
+    )
     print(f"  latent delta/person SD z0={fmt_num(chg[0]['delta_over_sd'], 3)}, RMS {fmt_num(rms, 3)}")
     print(f"  Ledoit-Wolf shrinkage {fmt_num(lin_fit.shrinkage, 3)}")
     print(f"  cloud mixed linear map: {pair_fit.method}")
@@ -709,7 +863,7 @@ def _self_test():
 # Evaluation
 # ---------------------------------------------------------------------------
 
-def run_evaluation(sections, n_boot, train_ablations):
+def run_evaluation(sections, n_boot, train_ablations, n_perm=N_PERM):
     import matplotlib.pyplot as plt
     import torch
     from sklearn.decomposition import PCA
@@ -1430,6 +1584,10 @@ def run_evaluation(sections, n_boot, train_ablations):
         say("Parkinson's disease")
         say("Linear mixed model with a random subject intercept. On- and off-medication")
         say("visits are repeated measures. LOSO holds out both visits of one subject.")
+        say("FDR uses the two-sided Pearson p-value of the LOSO correlation.")
+        say("A subject bootstrap supplies the 95% interval for that r.")
+        say("A subject-level UPDRS permutation of the same LOSO pipeline is also reported.")
+        say(f"Each test uses {n_perm} permutations.")
         say("FDR is Benjamini-Hochberg across the eight GaitEncoder tests (2 representations x 4 scores).")
         metadata = pd.read_excel(os.path.join(paths["pd"], "Metadata.xlsx"))
         metadata["ID"] = metadata["ID"].astype(str)
@@ -1478,24 +1636,29 @@ def run_evaluation(sections, n_boot, train_ablations):
             specs = [("DMU", ["dmu"], False), ("latent", z_cols, True)]
             for spec_name, cols, standardize in specs:
                 for outcome in outcomes:
+                    say(f"  {outcome} ~ {spec_name}: LOSO fit and {n_perm} subject permutations...")
                     result = parkinsons_lme(
-                        frame, outcome, cols, standardize=standardize, n_boot=n_boot, seed=SEED
+                        frame, outcome, cols, standardize=standardize,
+                        n_boot=n_boot, n_perm=n_perm, seed=SEED,
                     )
                     if spec_name == "DMU":
                         say(
-                            f"  {outcome} ~ DMU [{result['method']}]: slope "
+                            f"  {outcome} ~ DMU [{result['method']}]: in-sample slope "
                             f"{fmt_ci(result['slope'], *result['slope_ci'])} "
                             f"({result['stat_name']}={fmt_num(result['stat'])}, "
-                            f"df={result['df']}, unadjusted {p_label('p', result['p'])})"
+                            f"df={result['df']}, in-sample {p_label('p', result['p_insample'])})"
                         )
                     else:
                         say(
-                            f"  {outcome} ~ latent [{result['method']}]: "
+                            f"  {outcome} ~ latent [{result['method']}]: in-sample "
                             f"{result['stat_name']}({result['df']})={fmt_num(result['stat'])}, "
-                            f"unadjusted {p_label('p', result['p'])}"
+                            f"in-sample {p_label('p', result['p_insample'])}"
                         )
                     say(
                         f"    LOSO r {fmt_ci(result['r'], *result['r_ci'])}; "
+                        f"Pearson {p_label('p', result['p'])}; "
+                        f"subject-permutation {p_label('p', result['p_perm'])} "
+                        f"({result['n_perm_finite']} finite / {result['n_perm']} permutations); "
                         f"n_obs={result['n_obs']}, n_subjects={result['n_subjects']}"
                     )
                     add_test(
@@ -1504,11 +1667,16 @@ def run_evaluation(sections, n_boot, train_ablations):
                         estimate=result["slope"] if spec_name == "DMU" else result["r"],
                         ci=result["slope_ci"] if spec_name == "DMU" else result["r_ci"],
                         statistic=result["stat"], stat_name=result["stat_name"],
-                        df=result["df"], p=result["p"], effect=result["r"],
-                        effect_ci=result["r_ci"], n=result["n_obs"],
+                        df=result["df"], p=result["p"], p_insample=result["p_insample"],
+                        p_perm=result["p_perm"],
+                        effect=result["r"], effect_ci=result["r_ci"], n=result["n_obs"],
                         notes=(
                             f"{result['method']}; random subject intercept; "
-                            f"subjects={result['n_subjects']}; LOSO r is predictive, p is the mixed-model test"
+                            f"subjects={result['n_subjects']}; "
+                            f"p is the two-sided Pearson test of the LOSO correlation; "
+                            f"p_perm is a subject-level UPDRS permutation of the LOSO pipeline "
+                            f"({result['n_perm_finite']} finite of {result['n_perm']}); "
+                            f"in-sample {result['stat_name']} is descriptive"
                         ),
                     )
 
@@ -1774,6 +1942,8 @@ def run_evaluation(sections, n_boot, train_ablations):
     say("=" * 72)
     say("FDR-adjusted tests")
     say("Neuromuscular tests are adjusted together. Parkinson's tests are adjusted together.")
+    say("Parkinson's FDR p-values are two-sided Pearson tests of the LOSO correlation.")
+    say("The subject-permutation p is reported and is not FDR-adjusted.")
     say("Supplemental models and descriptive estimates are omitted here.")
     for family in ("nm", "pd"):
         family_tests = [t for t in tests if t["family"] == family and t.get("in_fdr")]
@@ -1782,13 +1952,19 @@ def run_evaluation(sections, n_boot, train_ablations):
         say("")
         say(f"--- {family.upper()} ({len(family_tests)} tests) ---")
         for t in family_tests:
-            extra = ""
-            if family == "pd" and "~ DMU" in t["analysis"] and np.isfinite(t.get("effect", np.nan)):
-                extra = f"; LOSO r {fmt_ci(t['effect'], *t['effect_ci'])}"
-            say(
-                f"  {t['model']}: {t['analysis']}: {fmt_ci(t['estimate'], *t['ci'])}{extra}; "
-                f"{p_label('p', t['p'])}; {p_label('p_FDR', t['p_fdr'])}"
-            )
+            if family == "pd":
+                say(
+                    f"  {t['model']}: {t['analysis']}: LOSO r {fmt_ci(t['effect'], *t['effect_ci'])}; "
+                    f"{p_label('p', t['p'])}; {p_label('p_FDR', t['p_fdr'])}; "
+                    f"permutation {p_label('p', t.get('p_perm', np.nan))}"
+                )
+                if "~ DMU" in t["analysis"] and np.isfinite(t.get("estimate", np.nan)):
+                    say(f"    in-sample slope {fmt_ci(t['estimate'], *t['ci'])}")
+            else:
+                say(
+                    f"  {t['model']}: {t['analysis']}: {fmt_ci(t['estimate'], *t['ci'])}; "
+                    f"{p_label('p', t['p'])}; {p_label('p_FDR', t['p_fdr'])}"
+                )
 
     out_dir = os.path.join(ROOT, "paper_eval_results")
     os.makedirs(out_dir, exist_ok=True)
@@ -1810,6 +1986,8 @@ def run_evaluation(sections, n_boot, train_ablations):
             "stat_name": t.get("stat_name", ""),
             "df": t.get("df", np.nan),
             "p": t.get("p", np.nan),
+            "p_insample": t.get("p_insample", np.nan),
+            "p_perm": t.get("p_perm", np.nan),
             "p_fdr": t.get("p_fdr", np.nan),
             "effect": t.get("effect", np.nan),
             "effect_ci_low": elo,
@@ -1846,13 +2024,20 @@ def uNM_prepost_strides(model, loader, device):
 
 def main():
     parser = argparse.ArgumentParser(description="Report GaitEncoder paper evaluations with CIs, two-sided tests, and FDR.")
-    parser.add_argument("--self-test", action="store_true", help="Check the mixed model, t-test, and FDR helpers on synthetic data.")
+    parser.add_argument(
+        "--self-test", action="store_true",
+        help="Check the mixed model, LOSO permutation test, t-test, and FDR helpers on synthetic data.",
+    )
     parser.add_argument(
         "--sections", nargs="+", default=["recon", "nm", "pd", "surgery"],
         choices=["recon", "nm", "pd", "surgery"],
         help="Which paper evaluations to run.",
     )
     parser.add_argument("--bootstrap", type=int, default=N_BOOT, help="Bootstrap resamples for predictive intervals.")
+    parser.add_argument(
+        "--permutations", type=int, default=N_PERM,
+        help="Subject-level UPDRS permutations for the Parkinson's LOSO correlation test.",
+    )
     parser.add_argument(
         "--skip-ablation-train", action="store_true",
         help="Require the supplemental VAE and autoencoder checkpoints instead of training them.",
@@ -1861,7 +2046,10 @@ def main():
     if args.self_test:
         _self_test()
         return
-    run_evaluation(set(args.sections), args.bootstrap, train_ablations=not args.skip_ablation_train)
+    run_evaluation(
+        set(args.sections), args.bootstrap,
+        train_ablations=not args.skip_ablation_train, n_perm=args.permutations,
+    )
 
 
 if __name__ == "__main__":
